@@ -82,6 +82,41 @@ Bring in the shared core, then port the stand, sit and get-up moves and the LS6 
 - **Robot names and PINs** come from the provisioning tool and the shared
   registry. Never hard-code them.
 
+## Which core runs what
+
+The ESP32-P4 has three processors:
+
+- **HP0:** connectivity, apps and behaviour.
+- **HP1:** the real-time control loop, at 200 Hz on Nino.
+- **LP:** the independent safety program.
+
+Put each piece of code on its core:
+
+| Folder | Core | What runs there |
+| --- | --- | --- |
+| `main/` | HP0 | Start-up and the development console |
+| `components/sirena_net/` | HP0 | Wi-Fi and BLE setup |
+| `components/sirena_profile/` | HP0 (at boot) | Robot type, serial and PIN; read once, then read-only |
+| `components/sirena_link/` | HP0 | App control; turns requests into commands for HP1 |
+| `components/sirena_cloud/` | HP0 | Cloud relay and OTA |
+| `components/sirena_behaviour/` | HP0 | Behaviour manager and command queue |
+| `components/sirena_telemetry/` | HP1 writes · HP0 drains | Lock-free ring buffer from HP1, logging on HP0 |
+| `components/sirena_sensors/` | Split | IMU on HP1 (SPI); touch, ToF, IR, power on HP0 (I²C) |
+| `components/sirena_control/` | HP1 | Fixed-rate control loop on a hardware timer |
+| `components/sirena_locomotion/` | HP1 | Motion player and locomotion supervisor |
+| `components/sirena_policy/` | HP1 | RL policy inside the control loop |
+| `components/sirena_safety/` | HP1 · LP | Safety filter on HP1; heartbeat and e-stop to LP |
+| `components/sirena_dxl/` | HP1 | Servo bus drivers |
+| `lp_core/` | LP | Heartbeat watchdog, battery, e-stop latch, servo relay |
+| `policy/` | Data for HP1 | RL policy weights |
+| `profile/` | Data, read on HP0 | Joint offsets, limits, directions |
+| `tools/, test/, docs/` | None | PC scripts, tests, documentation |
+| `components/nino_behaviours/` | HP0 → HP1 | Behaviours decided on HP0; their motion data played on HP1 |
+
+The full design, with rates, priorities, memory and how the cores talk to each
+other, is in `docs/code-architecture.md` on `main`. Today's tasks aren't pinned
+to a core yet; that doc lists the gaps.
+
 ## Docs
 
 On `main`, in `docs/`:
