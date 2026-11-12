@@ -20,11 +20,6 @@ from nino.kinematics import COMMAND_JOINTS, NinoModel
 
 GRAVITY = 9.81
 
-# IK seed on the human branch: thigh forward (hip_pitch < 0), knee bent
-# forward (knee > 0), shin back (ankle_pitch < 0). A straight-leg seed lets
-# the solver fall onto the bird-like branch with the knee pointing backward.
-KNEE_FORWARD_SEED = (0.0, 0.0, -0.4, 0.8, -0.4, 0.0)
-
 
 @dataclass
 class GaitParams:
@@ -42,7 +37,24 @@ class GaitParams:
     preview_time: float = 1.6      # preview horizon [s]
     arm_roll: float = 1.5          # shoulder roll for arms down [rad]
     first_swing: str = 'l'
+    knee: str = 'forward'          # IK branch: 'forward' (human) or 'backward'
+    turn: float = 0.0              # heading change per step [rad], + = left
     stand_height: float = 0.315    # torso height with straight legs [m]
+    # Extra hip roll on the standing leg during single support [rad], peaking
+    # mid-swing (sin shape). It tilts the pelvis to lift the swinging side:
+    # a common fix for servo sag on small humanoids. 0 = pure IK.
+    hip_roll_comp: float = 0.0
+    # Torso pitched back from upright [rad], + = lean back. Put into the IK, so
+    # mostly hip pitch changes, and the COM still follows the planned path.
+    # For a real robot that leans forward while walking (servo sag).
+    torso_lean_back: float = 0.0
+    # Static walking (sideways): the COM y follows the ZMP reference itself
+    # (moved over the support foot during double support, held there while the
+    # other foot is in the air) instead of the preview-control COM; x stays
+    # preview-controlled. Set zmp_y to the foot
+    # (0.040) so the body stands over the support foot, like a person
+    # balancing on one leg. Needs long double support to shift slowly.
+    static: bool = False
     extra: dict = field(default_factory=dict)
 
 
@@ -87,6 +99,16 @@ def preview_track(zmp_ref, dt, zc, horizon):
     return com, zmp
 
 
+def _rot2(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([[c, -s], [s, c]])
+
+
+def _rotz(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
 def _min_jerk(s):
     s = np.clip(s, 0.0, 1.0)
     return s ** 3 * (10 - 15 * s + 6 * s * s)
@@ -113,107 +135,138 @@ class WalkPattern:
         n_ssp = max(1, int(round(p.step_time * (1 - p.dsp_ratio) / p.dt)))
         n_start = int(round(p.t_start / p.dt))
         n_end = int(round(p.t_end / p.dt))
-
-        feet = {s: np.array([self.foot_home[s][0], self.foot_home[s][1], foot_z]) for s in 'lr'}
-        feet_start = {s: f.copy() for s, f in feet.items()}
         side_sign = {'l': 1.0, 'r': -1.0}
+        # Foot offset from the centre track, and the ZMP target in foot frame.
+        offset = {s: self.foot_home[s][:2].copy() for s in 'lr'}
+        zmp_local = {s: np.array([p.zmp_x, side_sign[s] * p.zmp_y - self.foot_home[s][1]])
+                     for s in 'lr'}
+
+        def footprint(center, side):
+            """Foot pose [x, y, z, yaw] for a centre-track pose (x, y, yaw)."""
+            xy = center[:2] + _rot2(center[2]) @ offset[side]
+            return np.array([xy[0], xy[1], foot_z, center[2]])
+
+        center = np.zeros(3)  # x, y, heading of the track between the feet
+        feet = {s: footprint(center, s) for s in 'lr'}
+        feet_start = {s: f.copy() for s, f in feet.items()}
 
         def zmp_of(side):
-            return np.array([feet[side][0] + p.zmp_x, side_sign[side] * p.zmp_y])
+            f = feet[side]
+            return f[:2] + _rot2(f[3]) @ zmp_local[side]
 
         mid = lambda: 0.5 * (zmp_of('l') + zmp_of('r'))  # noqa: E731
 
-        zmp, lf, rf, phase = [], [], [], []
+        zmp, lf, rf, phase, progress = [], [], [], [], []
 
-        def hold(n, z, ph):
-            for _ in range(n):
-                zmp.append(z.copy())
-                lf.append(feet['l'].copy())
-                rf.append(feet['r'].copy())
-                phase.append(ph)
+        def record(z, ph, prog=-1.0):
+            zmp.append(np.array(z, dtype=float))
+            lf.append(feet['l'].copy())
+            rf.append(feet['r'].copy())
+            phase.append(ph)
+            progress.append(prog)
 
         def shift(n, z0, z1, ph):
             for i in range(n):
-                s = _min_jerk((i + 1) / n)
-                zmp.append(z0 + (z1 - z0) * s)
-                lf.append(feet['l'].copy())
-                rf.append(feet['r'].copy())
-                phase.append(ph)
+                record(z0 + (z1 - z0) * _min_jerk((i + 1) / n), ph)
 
-        hold(n_start, mid(), 'stand')
+        for _ in range(n_start):
+            record(mid(), 'stand')
         swing = p.first_swing
         z_prev = mid()
-        x_ahead = 0.0  # x of the most forward footprint relative to home
         for k in range(p.steps + 1):
             support = 'r' if swing == 'l' else 'l'
             last = k == p.steps
-            # Footprint target: each step lands one step_length ahead of the
-            # other foot; the closing step brings the feet side by side.
-            target_x = self.foot_home[swing][0] + (x_ahead if last else x_ahead + p.step_length)
+            # Advance the centre track one step (turning first), then put the
+            # swing foot beside it. The closing step only brings the feet together.
+            if not last:
+                center[2] += p.turn
+                center[:2] += _rot2(center[2]) @ np.array([p.step_length, 0.0])
             shift(n_dsp, z_prev, zmp_of(support), 'dsp')
             start = feet[swing].copy()
-            end = np.array([target_x, start[1], foot_z])
+            end = footprint(center, swing)
             for i in range(n_ssp):
                 s = (i + 1) / n_ssp
                 sx = _min_jerk((s - 0.1) / 0.8)
                 feet[swing] = start + (end - start) * sx
                 feet[swing][2] = foot_z + p.lift * 0.5 * (1 - np.cos(2 * np.pi * s))
-                zmp.append(zmp_of(support))
-                lf.append(feet['l'].copy())
-                rf.append(feet['r'].copy())
-                phase.append(f'ssp_{support}')
+                record(zmp_of(support), f'ssp_{support}', s)
             feet[swing] = end
-            if not last:
-                x_ahead += p.step_length
             z_prev = zmp_of(support)
             swing = support
         shift(n_dsp, z_prev, mid(), 'dsp')
-        hold(n_end, mid(), 'stand')
+        for _ in range(n_end):
+            record(mid(), 'stand')
 
         self.zmp_ref = np.array(zmp)
-        self.lfoot = np.array(lf)
+        self.lfoot = np.array(lf)   # x, y, z, yaw per sample
         self.rfoot = np.array(rf)
+        # Torso faces the mean heading of the two feet.
+        self.torso_yaw = 0.5 * (self.lfoot[:, 3] + self.rfoot[:, 3])
         self.phase = phase
+        # Foot in the air per sample ('l', 'r' or '') and its swing progress 0..1.
+        self.swing_side = [{'ssp_r': 'l', 'ssp_l': 'r'}.get(ph, '') for ph in phase]
+        self.swing_progress = np.array(progress)
         self.t = np.arange(len(zmp)) * p.dt
 
         # COM height for the cart-table model, from the dipped stance.
-        q0 = self._solve_pose(np.array([0.0, 0.0, self.torso_z]), feet_start)
+        q0 = self._solve_pose(np.array([0.0, 0.0, self.torso_z]), 0.0, feet_start)
         self.zc = self.torso_z + m.com(q0)[2]
         cx, zx = preview_track(self.zmp_ref[:, 0], p.dt, self.zc, p.preview_time)
         cy, zy = preview_track(self.zmp_ref[:, 1], p.dt, self.zc, p.preview_time)
+        if p.static:
+            # Sideways only: forward motion stays smooth (preview), but the body
+            # goes right over the support foot and stays there in single support.
+            cy = self.zmp_ref[:, 1].copy()
+            zy = cy - self.zc / 9.81 * np.gradient(np.gradient(cy, p.dt), p.dt)
         self.com_ref = np.column_stack([cx, cy])
         self.zmp_model = np.column_stack([zx, zy])
 
     # ---------------------------------------------------------------- IK
-    def _solve_pose(self, torso, feet, guess=None):
+    def _torso_rot(self, torso_yaw):
+        """Torso orientation: yaw, then pitched back by torso_lean_back."""
+        a = -self.p.torso_lean_back           # rotation about +y; + leans forward
+        roty = np.array([[np.cos(a), 0.0, np.sin(a)], [0.0, 1.0, 0.0], [-np.sin(a), 0.0, np.cos(a)]])
+        return _rotz(torso_yaw) @ roty
+
+    def _solve_pose(self, torso, torso_yaw, feet, guess=None):
+        """Joint dict for a torso pose (xyz, yaw) and feet [x, y, z, yaw]."""
+        r_t = self._torso_rot(torso_yaw)
         q = {}
         for s in 'lr':
-            seed = KNEE_FORWARD_SEED if guess is None else guess[s]
-            ang = self.model.leg_ik(s, feet[s] - torso, guess=seed)
-            if ang[3] <= 0.0:  # slipped onto the knee-backward branch
-                ang = self.model.leg_ik(s, feet[s] - torso, guess=KNEE_FORWARD_SEED)
-            if ang[3] <= 0.0:
-                raise RuntimeError(f'{s} leg IK has no knee-forward solution (foot too far?)')
+            f = feet[s]
+            target_p = r_t.T @ (np.asarray(f[:3]) - torso)
+            target_r = r_t.T @ _rotz(f[3])
+            ang = self.model.leg_ik_branch(s, target_p, knee=self.p.knee, target_r=target_r,
+                                           guess=None if guess is None else guess[s])
             q.update(dict(zip(self.model.leg_joint_names(s), ang)))
         q['l_shoulder_roll'] = -self.p.arm_roll
         q['r_shoulder_roll'] = self.p.arm_roll
         return q
 
     def joint_trajectory(self, com_iters=3):
-        """(N, 20) joint array in COMMAND_JOINTS order, plus torso path."""
+        """(N, 20) joint array in COMMAND_JOINTS order, plus torso path (x, y, z, yaw)."""
         m = self.model
         out = np.zeros((len(self.t), len(COMMAND_JOINTS)))
-        torso_path = np.zeros((len(self.t), 3))
+        torso_path = np.zeros((len(self.t), 4))
         guess = None
         torso = np.array([0.0, 0.0, self.torso_z])
         for k in range(len(self.t)):
             feet = {'l': self.lfoot[k], 'r': self.rfoot[k]}
+            yaw = self.torso_yaw[k]
             for _ in range(com_iters):
-                q = self._solve_pose(torso, feet, guess)
-                c = m.com(q)
+                q = self._solve_pose(torso, yaw, feet, guess)
+                c = self._torso_rot(yaw) @ m.com(q)
                 torso[:2] = self.com_ref[k] - c[:2]
-            q = self._solve_pose(torso, feet, guess)
+            q = self._solve_pose(torso, yaw, feet, guess)
             guess = {s: [q[n] for n in m.leg_joint_names(s)] for s in 'lr'}
             out[k] = [q.get(n, 0.0) for n in COMMAND_JOINTS]
-            torso_path[k] = torso
+            swing = self.swing_side[k]
+            if self.p.hip_roll_comp and swing:
+                # +x hip roll axes: stance l_hip_roll +, or r_hip_roll -, lifts the swing side.
+                env = self.p.hip_roll_comp * np.sin(np.pi * self.swing_progress[k])
+                if swing == 'r':
+                    out[k, COMMAND_JOINTS.index('l_hip_roll')] += env
+                else:
+                    out[k, COMMAND_JOINTS.index('r_hip_roll')] -= env
+            torso_path[k] = [torso[0], torso[1], torso[2], yaw]
         return out, torso_path

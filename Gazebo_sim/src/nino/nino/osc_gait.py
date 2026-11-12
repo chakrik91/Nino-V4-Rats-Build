@@ -12,8 +12,8 @@ trajectory that SCRIPTS_T3/TEST0.m turns into servo packets:
   flat, foot placed (x, y, z) mm from its straight-leg spot, torso lowered
   by DIP mm.
 
-The foot offsets are solved here with the Nino V3 URDF IK (knee-forward
-branch) instead of AIK_T3_1, whose link lengths (72/72/43 mm) are from an
+The foot offsets are solved here with the Nino V3 URDF IK (knee branch
+chosen by `knee`) instead of AIK_T3_1, whose link lengths (72/72/43 mm) are from an
 older leg. TEST0.m plots a COM path but never sends it, so there is no body
 shift beyond what the foot offsets produce, same as on the robot.
 """
@@ -24,9 +24,6 @@ import numpy as np
 
 from nino.kinematics import COMMAND_JOINTS, NinoModel
 
-KNEE_FORWARD_SEED = (0.0, 0.0, -0.4, 0.8, -0.4, 0.0)
-
-
 @dataclass
 class OscParams:
     cycle_time: float = 1.0                 # T in osc2.m [s], one left + one right step
@@ -36,6 +33,7 @@ class OscParams:
     a_bal: tuple = (0.0, 4.0, 10.0)         # A_bal [mm]: x, y sway, z bob
     dip: float = 20.0                       # DIP in TEST0.m [mm]
     arm_roll: float = 1.5                   # shoulder roll for arms down [rad]
+    knee: str = 'forward'                   # IK branch: 'forward' or 'backward'
 
 
 def right_rotate(a, r):
@@ -118,12 +116,8 @@ class OscillatorGait:
         for s in 'lr':
             x, y, z = np.asarray(offsets_mm[s]) / 1000.0
             target = self.foot_home[s] + np.array([x, y, self.p.dip / 1000.0 + z])
-            seed = KNEE_FORWARD_SEED if guess is None else guess[s]
-            ang = self.model.leg_ik(s, target, guess=seed)
-            if ang[3] <= 0.0:
-                ang = self.model.leg_ik(s, target, guess=KNEE_FORWARD_SEED)
-            if ang[3] <= 0.0:
-                raise RuntimeError(f'{s} leg IK has no knee-forward solution')
+            ang = self.model.leg_ik_branch(s, target, knee=self.p.knee,
+                                           guess=None if guess is None else guess[s])
             q.update(dict(zip(self.model.leg_joint_names(s), ang)))
         q['l_shoulder_roll'] = -self.p.arm_roll
         q['r_shoulder_roll'] = self.p.arm_roll

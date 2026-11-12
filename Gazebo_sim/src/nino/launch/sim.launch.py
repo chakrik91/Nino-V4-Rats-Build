@@ -76,6 +76,9 @@ def generate_launch_description():
             '-topic', 'robot_description',
             '-name', 'nino',
             '-z', LaunchConfiguration('z'),
+            '-R', LaunchConfiguration('roll'),
+            '-P', LaunchConfiguration('pitch'),
+            '-Y', LaunchConfiguration('yaw'),
         ],
         output='screen',
     )
@@ -129,6 +132,17 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 'rviz', default_value='false', description='Also open RViz.'
+            ),
+            DeclareLaunchArgument(
+                'roll', default_value='0.0', description='Spawn roll [rad].'
+            ),
+            DeclareLaunchArgument(
+                'pitch', default_value='0.0',
+                description='Spawn pitch [rad]: 1.5708 = lying face down, -1.5708 = on its back '
+                '(use with z:=0.12).',
+            ),
+            DeclareLaunchArgument(
+                'yaw', default_value='0.0', description='Spawn yaw [rad].'
             ),
             SetEnvironmentVariable(
                 name='GZ_SIM_RESOURCE_PATH',

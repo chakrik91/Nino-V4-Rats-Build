@@ -18,7 +18,10 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         (share(), ['package.xml']),
-        (share('config'), glob('config/*')),
+        (share('config'), glob('config/*.yaml')),
+        (share('config', 'actions', 'knee_forward'), glob('config/actions/knee_forward/*.txt')),
+        (share('config', 'actions', 'knee_backward'), glob('config/actions/knee_backward/*.txt')),
+        (share('config', 'actions'), glob('config/actions/*.yaml')),
         (share('launch'), glob('launch/*.launch.py')),
         (share('meshes', 'visual'), glob('meshes/visual/*.stl')),
         (share('meshes', 'collision'), glob('meshes/collision/*.stl')),
@@ -40,6 +43,12 @@ setup(
     entry_points={
         'console_scripts': [
             'walker = nino.walker:main',
+            'walk_recorder = nino.walk_recorder:main',
+            'teleop_keys = nino.teleop_keys:main',
+            'export_actions = nino.export_actions:main',
+            'action_player = nino.action_player:main',
+            'show_pose = nino.show_pose:main',
+            'play_frames = nino.play_frames:main',
         ],
     },
 )

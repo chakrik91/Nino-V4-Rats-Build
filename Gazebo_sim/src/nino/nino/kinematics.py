@@ -9,6 +9,12 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+# IK seeds per knee branch: hip_yaw, hip_roll, hip_pitch, knee, ankle_pitch, ankle_roll.
+KNEE_SEEDS = {
+    'forward': (0.0, 0.0, -0.4, 0.8, -0.4, 0.0),
+    'backward': (0.0, 0.0, 0.4, -0.8, 0.4, 0.0),
+}
+
 LEG_JOINTS = ('hip_yaw', 'hip_roll', 'hip_pitch', 'knee', 'ankle_pitch', 'ankle_roll')
 
 # Order of /forward_position_controller/commands (config/controllers.yaml).
@@ -150,6 +156,29 @@ class NinoModel:
             jjt = jac @ jac.T + lam * np.eye(6)
             q = q + jac.T @ np.linalg.solve(jjt, err)
         return q
+
+    def leg_ik_branch(self, side, target_p, knee='forward', guess=None, target_r=None):
+        """Leg IK on a chosen knee branch.
+
+        The leg has two solutions for most foot poses:
+          'forward'   human-like, knee bent forward: knee > 0,
+                      hip_pitch and ankle_pitch < 0.
+          'backward'  knee bent backward: knee < 0. The CAD zero pose already
+                      sits on this side (knee axis 1.6 cm behind the hip-ankle
+                      line), so it needs less bend and looks more upright.
+        guess (previous sample) keeps the branch; if the solver still lands on
+        the wrong side it restarts from the branch seed.
+        """
+        if knee not in KNEE_SEEDS:
+            raise ValueError(f"knee must be one of {tuple(KNEE_SEEDS)}, got '{knee}'")
+        seed = KNEE_SEEDS[knee]
+        sign = 1.0 if knee == 'forward' else -1.0
+        ang = self.leg_ik(side, target_p, target_r, guess=seed if guess is None else guess)
+        if sign * ang[3] <= 0.0:
+            ang = self.leg_ik(side, target_p, target_r, guess=seed)
+        if sign * ang[3] <= 0.0:
+            raise RuntimeError(f'{side} leg IK has no knee-{knee} solution (foot too far?)')
+        return ang
 
     def leg_joint_names(self, side):
         return [f'{side}_{n}' for n in LEG_JOINTS]

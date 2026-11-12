@@ -1,0 +1,14 @@
+# Written by export_actions with the walk files; players read cycle_period.
+cycle_period: 2.800   # s per file (2 steps)
+rows: 50
+step_time: 1.4
+dsp_ratio: 0.55
+step_length: 0.03
+static: True
+turn: 0.12
+dip: 0.02
+lift: 0.03
+zmp_y: 0.035
+turn_zmp_y: 0.035
+hip_roll_comp_deg: 0.0
+torso_lean_back_deg: 3.0

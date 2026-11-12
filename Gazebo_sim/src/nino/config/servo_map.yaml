@@ -1,0 +1,52 @@
+# Nino V3 servo map: URDF joint <-> Dynamixel servo, for the action files.
+#
+#   tick = zero_tick + direction * angle_rad * ticks_per_rad
+#   MX-28:  0..4095 over 360 deg (651.9 ticks/rad), centre 2048
+#   AX-12A: 0..1023 over 300 deg (195.4 ticks/rad), centre 512
+#
+# zero_tick is the tick the servo reads when the joint is at the URDF zero
+# pose (legs straight, feet flat, arms out level, head forward). direction is
+# +1 if a positive URDF angle increases the tick, else -1.
+#
+# Leg IDs on the robot go from the ankle up to the hip (odd = left, even =
+# right): 1-2 ankle roll, 3-4 ankle pitch, 5-6 knee, 7-8 hip pitch,
+# 9-10 hip roll, 11-12 hip yaw. (The MATLAB order was hip to ankle.)
+#
+# Arms (IDs 13-18) from the old hardware code (MATLAB SERVO_DATA_T3_1.m and
+# the old neutral 13-16 = 818 204 818 204, 17-20 = 511): there, arm angle 0 =
+# arms hanging down; in the URDF arms down is shoulder roll -90 (l) / +90 (r).
+# Shoulder pitch zero ticks 818/204, rolls and elbows centred, directions as
+# in the MATLAB code. Not checked on the robot yet (arms not connected).
+#
+# Robot checks (2026-11-11): zero ticks 2048 = legs straight (neutral).
+# Hip pitch and knee: right side direction -1, left +1. Ankle pitch: left -1,
+# right +1 (found on the robot 2026-11-11: the walk's ankles went the wrong way). Confirmed by replaying the hardware forward get-up sequence
+# (config/poses/forward_getup.txt) with play_frames: it matches the robot,
+# arms included. Hip yaw/roll and ankle roll directions not checked yet.
+#
+# Originally PROVISIONAL. IDs follow the MATLAB
+# SERVO_DATA_T3_1.m order (legs interleaved left/right from the hip down,
+# then arms interleaved), extended with hip yaw, neck and head for V3.
+# Directions are +1 and zero ticks the servo centre. Fix these from the robot,
+# then regenerate the files: ros2 run nino export_actions
+joints:
+  l_ankle_roll:     {id: 1,  model: MX-28,  direction: 1, zero_tick: 2048}
+  r_ankle_roll:     {id: 2,  model: MX-28,  direction: 1, zero_tick: 2048}
+  l_ankle_pitch:    {id: 3,  model: MX-28,  direction: -1, zero_tick: 2048}
+  r_ankle_pitch:    {id: 4,  model: MX-28,  direction: 1, zero_tick: 2048}
+  l_knee:           {id: 5,  model: MX-28,  direction: 1, zero_tick: 2048}
+  r_knee:           {id: 6,  model: MX-28,  direction: -1, zero_tick: 2048}
+  l_hip_pitch:      {id: 7,  model: MX-28,  direction: 1, zero_tick: 2048}
+  r_hip_pitch:      {id: 8,  model: MX-28,  direction: -1, zero_tick: 2048}
+  l_hip_roll:       {id: 9,  model: MX-28,  direction: 1, zero_tick: 2048}
+  r_hip_roll:       {id: 10, model: MX-28,  direction: 1, zero_tick: 2048}
+  l_hip_yaw:        {id: 11, model: MX-28,  direction: 1, zero_tick: 2048}
+  r_hip_yaw:        {id: 12, model: MX-28,  direction: 1, zero_tick: 2048}
+  l_shoulder_pitch: {id: 13, model: AX-12A, direction: 1, zero_tick: 818}
+  r_shoulder_pitch: {id: 14, model: AX-12A, direction: -1, zero_tick: 204}
+  l_shoulder_roll:  {id: 15, model: AX-12A, direction: -1, zero_tick: 512}
+  r_shoulder_roll:  {id: 16, model: AX-12A, direction: -1, zero_tick: 512}
+  l_elbow:          {id: 17, model: AX-12A, direction: -1, zero_tick: 512}
+  r_elbow:          {id: 18, model: AX-12A, direction: -1, zero_tick: 512}
+  neck_yaw:         {id: 19, model: AX-12A, direction: 1, zero_tick: 512}
+  head_pitch:       {id: 20, model: AX-12A, direction: 1, zero_tick: 512}
