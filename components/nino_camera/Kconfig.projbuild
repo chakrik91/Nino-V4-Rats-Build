@@ -1,0 +1,8 @@
+menu "IMX219 stream"
+
+config EXAMPLE_JPEG_QUALITY
+    int "JPEG quality (1-100)"
+    range 10 90
+    default 80
+
+endmenu

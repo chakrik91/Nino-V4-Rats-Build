@@ -1,6 +1,7 @@
 /*
  * App HTTP API on port 80.
  * Bot details: GET /status, /volume, /speaker/volume, /device/name.
+ * With the camera bound, GET / is the live view and /status stays the bot JSON.
  * WAV chunks: POST /play_wav plus pause, resume, stop, and status.
  * PCM: WebSocket /ws/audio-stream. A second client gets {"ok":false,"error":"busy"}.
  */
@@ -27,6 +28,12 @@ static const char *TAG = "nino_http";
 
 static httpd_handle_t s_server;
 static volatile int s_audio_fd = -1;
+static esp_err_t (*s_http_extra)(void *);
+
+void nino_net_bind_http(esp_err_t (*attach)(void *server))
+{
+    s_http_extra = attach;
+}
 
 typedef struct {
     httpd_handle_t hd;
@@ -257,12 +264,14 @@ static esp_err_t status_get(httpd_req_t *req)
     json_escape(ssid, sizeof ssid, info.ssid);
     json_escape(fw, sizeof fw, info.firmware);
 
-    char json[512];
+    char mac[13];
+    nino_wifi_sta_mac_hex(mac);
+    char json[640];
     snprintf(json, sizeof json,
-             "{\"device_name\":\"%s\",\"wifi_ssid\":\"%s\",\"volume\":%d,"
+             "{\"device_name\":\"%s\",\"device_id\":\"%s\",\"mac\":\"%s\",\"wifi_ssid\":\"%s\",\"volume\":%d,"
              "\"firmware\":\"%s\",\"ip\":\"%s\",\"mdns_host\":\"%s\","
              "\"face_track\":{\"enabled\":false}}",
-             name, ssid, info.volume, fw, info.ip, info.mdns_host);
+             name, mac, mac, ssid, info.volume, fw, info.ip, info.mdns_host);
     return send_json(req, 200, json);
 }
 
@@ -345,24 +354,35 @@ static esp_err_t wifi_status_get(httpd_req_t *req)
 
 static esp_err_t wifi_config_post(httpd_req_t *req)
 {
-    char body[160];
+    char body[384];
     if (read_small(req, body, sizeof body) != ESP_OK) {
         return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
     }
     char ssid[33];
     char password[65];
+    char voice[160];
     password[0] = '\0';
-    if (!json_str(body, "ssid", ssid, sizeof ssid)) {
+    bool have_ssid = json_str(body, "ssid", ssid, sizeof ssid);
+    bool have_voice = json_str(body, "voice_ws", voice, sizeof voice);
+    if (!have_ssid && !have_voice) {
         return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
     }
-    json_str(body, "password", password, sizeof password);
-    trim(ssid);
-    esp_err_t err = nino_wifi_apply(ssid, password);
-    if (err == ESP_ERR_INVALID_ARG) {
-        return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_wifi\"}");
+    if (have_ssid) {
+        json_str(body, "password", password, sizeof password);
+        trim(ssid);
+        esp_err_t err = nino_wifi_apply(ssid, password);
+        if (err == ESP_ERR_INVALID_ARG) {
+            return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_wifi\"}");
+        }
+        if (err != ESP_OK) {
+            return send_json(req, 500, "{\"ok\":false,\"error\":\"store\"}");
+        }
     }
-    if (err != ESP_OK) {
-        return send_json(req, 500, "{\"ok\":false,\"error\":\"store\"}");
+    if (have_voice) {
+        trim(voice);
+        if (nino_server_set_voice_url(voice) != ESP_OK) {
+            return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_voice_url\"}");
+        }
     }
     return send_json(req, 200, "{\"ok\":true,\"state\":1}");
 }
@@ -429,8 +449,22 @@ static esp_err_t play_wav_post(httpd_req_t *req)
     if (httpd_req_get_hdr_value_str(req, "X-Nino-Stream", stream, sizeof stream) == ESP_OK) {
         gapless = stream[0] == '1';
     }
+    char eye[24];
+    if (httpd_req_get_hdr_value_str(req, "X-Nino-Eye-Expression", eye, sizeof eye) == ESP_OK) {
+        ESP_LOGI(TAG, "eye %s", eye);
+    }
+    char voice_url[160];
+    if (httpd_req_get_hdr_value_str(req, "X-Nino-Voice-Ws-Url", voice_url, sizeof voice_url) == ESP_OK) {
+        nino_server_set_voice_url(voice_url);
+    }
 
     esp_err_t err = nino_wav_enqueue(wav, total, gapless);
+    char ack[8];
+    if (err == ESP_OK &&
+        httpd_req_get_hdr_value_str(req, "X-Nino-Prompt-Ack", ack, sizeof ack) == ESP_OK &&
+        ack[0] == '1') {
+        nino_server_note_prompt_ack();
+    }
     free(wav);
     return enqueue_result(req, err);
 }
@@ -619,7 +653,7 @@ esp_err_t nino_http_start(void)
     config.server_port = 80;
     config.core_id = 0;
     config.stack_size = 8192;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 24;
     config.max_open_sockets = 6;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -633,7 +667,6 @@ esp_err_t nino_http_start(void)
     }
 
     const httpd_uri_t routes[] = {
-        {.uri = "/", .method = HTTP_GET, .handler = status_get},
         {.uri = "/status", .method = HTTP_GET, .handler = status_get},
         {.uri = "/volume", .method = HTTP_GET, .handler = volume_route},
         {.uri = "/volume", .method = HTTP_POST, .handler = volume_route},
@@ -655,6 +688,20 @@ esp_err_t nino_http_start(void)
         err = httpd_register_uri_handler(s_server, &routes[i]);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "route %s: %s", routes[i].uri, esp_err_to_name(err));
+            return err;
+        }
+    }
+    if (s_http_extra != NULL) {
+        err = s_http_extra(s_server);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "camera routes: %s", esp_err_to_name(err));
+            return err;
+        }
+    } else {
+        const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = status_get};
+        err = httpd_register_uri_handler(s_server, &root);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "route /: %s", esp_err_to_name(err));
             return err;
         }
     }

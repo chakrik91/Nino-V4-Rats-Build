@@ -9,9 +9,11 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 
+#include "cam_stream.h"
 #include "nino_actions.h"
 #include "nino_net.h"
 #include "nino_speaker.h"
+#include "nino_wake.h"
 #include "sirena_dxl.h"
 #include "sirena_sensors.h"
 
@@ -57,6 +59,18 @@ static void start_network(bool speaker_ok)
         nino_net_bind_audio(&ops);
     }
     nino_net_start();
+    if (speaker_ok) {
+        static const nino_server_mic_ops_t mic = {
+            .read_pcm = nino_speaker_read_pcm,
+        };
+        nino_server_bind_mic(&mic);
+    }
+    char mac[13];
+    nino_wifi_sta_mac_hex(mac);
+    nino_server_link_start(mac);
+    if (speaker_ok) {
+        nino_wake_start();
+    }
 }
 
 static void log_reading(const sirena_sensors_reading_t *sample)
@@ -143,6 +157,13 @@ static void body_task(void *arg)
         speaker_ok = nino_speaker_init(sirena_sensors_bus()) == ESP_OK;
     } else {
         ESP_LOGE(TAG, "I2C bus did not start");
+    }
+
+    /* IMX219 shares this I2C bus (SDA GPIO7, SCL GPIO8, 100 kHz). */
+    if (cam_stream_start() == ESP_OK) {
+        nino_net_bind_http(cam_http_attach);
+    } else {
+        ESP_LOGE(TAG, "camera did not start");
     }
 
     bool servos_ok = sirena_dxl_start() == ESP_OK;

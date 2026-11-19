@@ -1,0 +1,34 @@
+menu "NiNO server"
+
+config NINO_SERVER_HOST
+    string "NiNO server host"
+    default ""
+    help
+        IP or hostname of the NiNO server. Used when NVS has no voice URL.
+        Leave empty to stay disconnected until a URL is stored.
+
+config NINO_SERVER_PORT
+    int "NiNO server port"
+    default 8000
+    range 1 65535
+
+config NINO_REMOTE_HOST
+    string "Remote NiNO server host"
+    default ""
+    help
+        Used in remote mode when NVS has no remote URL. Leave empty.
+        This server is plain ws, so the port below is 8000 and TLS stays off.
+
+config NINO_REMOTE_PORT
+    int "Remote NiNO server port"
+    default 8000
+    range 1 65535
+
+config NINO_LOCAL_PORT
+    int "Local NiNO server port"
+    default 8000
+    range 1 65535
+    help
+        Port used by voice connect and by LAN discovery auto-pair.
+
+endmenu

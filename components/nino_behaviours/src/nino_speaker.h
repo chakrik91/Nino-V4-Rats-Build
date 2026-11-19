@@ -30,3 +30,9 @@ void nino_speaker_apply(void);
 esp_err_t nino_speaker_open_pcm(uint32_t rate_hz);
 esp_err_t nino_speaker_write_pcm(const void *stereo_pcm, size_t bytes);
 void nino_speaker_close_pcm(void);
+
+/* Read 16 kHz mono 16-bit PCM from the ES8311 mic. bytes is the buffer size. */
+esp_err_t nino_speaker_read_pcm(void *mono_pcm, size_t bytes, size_t *got);
+
+/* True while a local clip is using the codec. */
+bool nino_speaker_busy(void);

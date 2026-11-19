@@ -1,0 +1,7 @@
+dependencies:
+  idf: ">=5.5.3"
+  # 2.6 / 2.5 ship a P4 rev v1.x IPA library. 2.4's IDF 6 library uses
+  # sh2add, which this v1.3 chip rejects as an illegal instruction.
+  espressif/esp_video: "2.6.0"
+  espressif/esp_ipa: "2.5.0"
+  mushbraindave/esp_cam_sensor_imx: "0.3.0"

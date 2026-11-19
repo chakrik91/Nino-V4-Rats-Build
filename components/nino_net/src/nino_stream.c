@@ -16,7 +16,7 @@
 
 static const char *TAG = "nino_stream";
 
-#define CLIP_SLOTS 3
+#define CLIP_SLOTS 16
 #define PUMP_SAMPLES 640
 #define WS_SAMPLES 11024
 #define GRACE_US 400000
@@ -230,16 +230,25 @@ esp_err_t nino_wav_enqueue(const uint8_t *wav, size_t len, bool gapless)
         }
     }
 
-    if (!take()) {
-        free(pcm);
-        return ESP_ERR_INVALID_STATE;
-    }
     esp_err_t result = ESP_OK;
-    if (s_owner == STREAM_WS) {
-        result = ESP_ERR_NOT_SUPPORTED;
-    } else if (s_count >= CLIP_SLOTS) {
-        result = ESP_ERR_NOT_ALLOWED;
-    } else {
+    bool queued = false;
+    for (int attempt = 0; attempt < 40 && !queued; attempt++) {
+        if (!take()) {
+            free(pcm);
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (s_owner == STREAM_WS) {
+            result = ESP_ERR_NOT_SUPPORTED;
+            give();
+            break;
+        }
+        if (s_count >= CLIP_SLOTS) {
+            give();
+            vTaskDelay(pdMS_TO_TICKS(25));
+            result = ESP_ERR_NOT_ALLOWED;
+            continue;
+        }
+        result = ESP_OK;
         size_t slot = (s_head + s_count) % CLIP_SLOTS;
         s_clips[slot].pcm = pcm;
         s_clips[slot].samples = samples;
@@ -251,10 +260,11 @@ esp_err_t nino_wav_enqueue(const uint8_t *wav, size_t len, bool gapless)
         s_grace_us = 0;
         s_need_close = false;
         pcm = NULL;
+        queued = true;
         ESP_LOGI(TAG, "wav queued %lu Hz, %u samples, %u waiting",
                  (unsigned long)rate, (unsigned)samples, (unsigned)(s_count - 1));
+        give();
     }
-    give();
     free(pcm);
     return result;
 }

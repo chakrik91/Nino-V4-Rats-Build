@@ -437,6 +437,46 @@ esp_err_t nino_device_name_set(const char *name)
     return ESP_OK;
 }
 
+static void format_mac(char out[13])
+{
+    uint8_t mac[6] = { 0 };
+    if (s_hw) {
+        esp_wifi_get_mac(WIFI_IF_STA, mac);
+    }
+    snprintf(out, 13, "%02x%02x%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void nino_wifi_sta_mac_hex(char out[13])
+{
+    if (out == NULL) {
+        return;
+    }
+    format_mac(out);
+}
+
+bool nino_wifi_sta_ready(char mac_hex[13])
+{
+    bool ready = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        ready = s_connected && s_ip[0] != '\0';
+        xSemaphoreGive(s_lock);
+    }
+    if (mac_hex != NULL) {
+        format_mac(mac_hex);
+    }
+    if (!ready || mac_hex == NULL) {
+        return ready;
+    }
+    for (int i = 0; i < 12; i++) {
+        if (mac_hex[i] != '0') {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t nino_volume_set(int volume)
 {
     if (volume < 0 || volume > 100) {

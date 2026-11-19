@@ -15,8 +15,14 @@
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
+
+#ifndef CONFIG_NINO_LOCAL_PORT
+#define CONFIG_NINO_LOCAL_PORT 8000
+#endif
 
 #include "nino_actions.h"
+#include "nino_net.h"
 #include "nino_speaker.h"
 #include "sirena_dxl.h"
 
@@ -156,6 +162,8 @@ static void list_actions(void)
     ESP_LOGI(TAG, "actions: both arms wave, bow, clap, clap_sim, flex, flying kiss, forward getup, genact 3, intentional fall, neutral, sit sleep, squat, stand to sit, walk front");
     ESP_LOGI(TAG, "stop ends walk front and returns to neutral");
     ESP_LOGI(TAG, "speaker volume <0-100> sets the speaker level");
+    ESP_LOGI(TAG, "voice connect <IPv4> [port] saves the local server; voice mode local uses it");
+    ESP_LOGI(TAG, "device id prints the Wi-Fi MAC; Ok Nino or voice start opens a conversation");
 }
 
 static int parse_action(const uint8_t *start, const uint8_t *end)
@@ -794,10 +802,218 @@ static int read_key(void)
     return ch;
 }
 
+static bool ipv4_ok(const char *text)
+{
+    unsigned a = 0;
+    unsigned b = 0;
+    unsigned c = 0;
+    unsigned d = 0;
+    char tail = 0;
+    if (sscanf(text, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) {
+        return false;
+    }
+    return a <= 255 && b <= 255 && c <= 255 && d <= 255;
+}
+
+static const char *skip_space(const char *text)
+{
+    while (*text == ' ' || *text == '\t') {
+        text++;
+    }
+    return text;
+}
+
+static bool take_word(const char **cursor, char *out, size_t out_len)
+{
+    const char *text = skip_space(*cursor);
+    if (*text == '\0' || out_len == 0) {
+        return false;
+    }
+    size_t n = 0;
+    while (*text != '\0' && *text != ' ' && *text != '\t') {
+        if (n + 1 >= out_len) {
+            return false;
+        }
+        out[n++] = *text++;
+    }
+    out[n] = '\0';
+    *cursor = text;
+    return true;
+}
+
+static bool starts_text(const char *typed, const char *prefix)
+{
+    while (*prefix != '\0') {
+        if (*typed == '\0' || tolower((unsigned char)*typed) != tolower((unsigned char)*prefix)) {
+            return false;
+        }
+        typed++;
+        prefix++;
+    }
+    return true;
+}
+
+static void print_voice_status(void)
+{
+    char url[160];
+    bool up = false;
+    bool local = false;
+    char mac[13];
+    nino_server_link_status(url, sizeof url, &up, &local);
+    nino_wifi_sta_mac_hex(mac);
+    printf("device_id: %s\n", mac);
+    printf("server mode: %s\n", local ? "local" : "remote");
+    printf("voice url: \"%s\"\n", url[0] != '\0' ? url : "(not set)");
+    printf("control: %s\n", up ? "up" : "down");
+}
+
+static bool handle_device_line(const char *line)
+{
+    if (!starts_text(line, "device")) {
+        return false;
+    }
+    const char *rest = line + 6;
+    if (*rest != '\0' && *rest != ' ' && *rest != '\t') {
+        return false;
+    }
+    rest = skip_space(rest);
+    char word[16];
+    char mac[13];
+    nino_wifi_sta_mac_hex(mac);
+    if (!take_word(&rest, word, sizeof word) || !same_text(word, "id")) {
+        printf("Usage: device id\n");
+        return true;
+    }
+    if (skip_space(rest)[0] != '\0') {
+        printf("device_id is the Wi-Fi STA MAC and cannot be changed (%s)\n", mac);
+        return true;
+    }
+    printf("device_id: %s\n", mac);
+    return true;
+}
+
+static bool handle_voice_line(const char *line)
+{
+    if (!starts_text(line, "voice")) {
+        return false;
+    }
+    const char *rest = line + 5;
+    if (*rest != '\0' && *rest != ' ' && *rest != '\t') {
+        return false;
+    }
+    rest = skip_space(rest);
+    char word[16];
+    if (!take_word(&rest, word, sizeof word)) {
+        printf("Usage: voice connect <IPv4> [port] | voice mode [local|remote] | voice status | voice start\n");
+        return true;
+    }
+    if (same_text(word, "start")) {
+        if (skip_space(rest)[0] != '\0') {
+            printf("Usage: voice start\n");
+            return true;
+        }
+        nino_server_link_open_voice();
+        printf("voice socket requested\n");
+        return true;
+    }
+    if (same_text(word, "status")) {
+        print_voice_status();
+        return true;
+    }
+    if (same_text(word, "connect")) {
+        char ip[16];
+        char port_word[8];
+        int port = CONFIG_NINO_LOCAL_PORT;
+        if (!take_word(&rest, ip, sizeof ip) || !ipv4_ok(ip)) {
+            printf("Usage: voice connect <IPv4> [port]   (default port %d)\n", CONFIG_NINO_LOCAL_PORT);
+            return true;
+        }
+        if (take_word(&rest, port_word, sizeof port_word)) {
+            char *end = NULL;
+            long value = strtol(port_word, &end, 10);
+            if (end == port_word || *end != '\0' || value < 1 || value > 65535 || skip_space(rest)[0] != '\0') {
+                printf("Invalid port\n");
+                return true;
+            }
+            port = (int)value;
+        }
+        char uri[160];
+        snprintf(uri, sizeof uri, "ws://%s:%d/voice-query", ip, port);
+        if (nino_server_set_local_url(uri) != ESP_OK) {
+            printf("Could not save local URL\n");
+            return true;
+        }
+        printf("Saved local voice url %s\n", uri);
+        if (!nino_server_mode_is_local()) {
+            printf("Remote mode is active. Type: voice mode local\n");
+        } else {
+            printf("Type voice start to open a conversation\n");
+        }
+        return true;
+    }
+    if (same_text(word, "local") || same_text(word, "remote")) {
+        const char *uri = skip_space(rest);
+        bool local = same_text(word, "local");
+        if (uri[0] == '\0') {
+            printf("Usage: voice %s <ws-uri>\n", word);
+            print_voice_status();
+            return true;
+        }
+        esp_err_t err = local ? nino_server_set_local_url(uri) : nino_server_set_remote_url(uri);
+        if (err != ESP_OK) {
+            printf("Could not save %s URL\n", word);
+            return true;
+        }
+        printf("Saved %s URL %s\n", word, uri);
+        if (local && !nino_server_mode_is_local()) {
+            printf("Remote mode is active. Type: voice mode local\n");
+        } else if (!local && nino_server_mode_is_local()) {
+            printf("Local mode is active. Type: voice mode remote\n");
+        }
+        return true;
+    }
+    if (same_text(word, "url")) {
+        const char *uri = skip_space(rest);
+        if (uri[0] == '\0') {
+            print_voice_status();
+            return true;
+        }
+        if (nino_server_set_voice_url(uri) != ESP_OK) {
+            printf("Could not save voice URL\n");
+            return true;
+        }
+        print_voice_status();
+        return true;
+    }
+    if (same_text(word, "mode")) {
+        char which[16];
+        if (skip_space(rest)[0] == '\0') {
+            print_voice_status();
+            return true;
+        }
+        if (!take_word(&rest, which, sizeof which) || skip_space(rest)[0] != '\0') {
+            printf("Usage: voice mode [local|remote]\n");
+            return true;
+        }
+        if (same_text(which, "local")) {
+            nino_server_set_mode(true);
+        } else if (same_text(which, "remote")) {
+            nino_server_set_mode(false);
+        } else {
+            printf("Usage: voice mode [local|remote]\n");
+            return true;
+        }
+        print_voice_status();
+        return true;
+    }
+    printf("Usage: voice connect <IPv4> [port] | voice mode [local|remote] | voice status | voice start\n");
+    return true;
+}
+
 static void cli_task(void *arg)
 {
     (void)arg;
-    char line[48];
+    char line[160];
     size_t length = 0;
 
     if (!usb_serial_jtag_is_driver_installed()) {
@@ -849,6 +1065,10 @@ static void cli_task(void *arg)
             }
             if (same_text(line, "walk front")) {
                 play_walk_front();
+                show_prompt();
+                continue;
+            }
+            if (handle_voice_line(line) || handle_device_line(line)) {
                 show_prompt();
                 continue;
             }

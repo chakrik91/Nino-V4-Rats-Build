@@ -3,10 +3,11 @@ set(NINO_CLIPS "${CMAKE_CURRENT_LIST_DIR}/../../V3 audio files")
 set(NINO_POSES "${CMAKE_CURRENT_LIST_DIR}/../../txt")
 set(NINO_GESTURES "${CMAKE_CURRENT_LIST_DIR}/../../poses")
 
-idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/nino_actions.c" "src/minimp3_impl.c"
+idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/nino_actions.c" "src/nino_wake.cpp" "src/minimp3_impl.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "src"
-                       REQUIRES sirena_sensors sirena_dxl nino_net esp_codec_dev esp_driver_i2s esp_driver_usb_serial_jtag
+                       REQUIRES sirena_sensors sirena_dxl nino_net nino_camera nino_microwakeword
+                                esp_codec_dev esp_driver_i2s esp_driver_usb_serial_jtag
                        EMBED_FILES
                            "${NINO_CLIPS}/booting_upv3.mp3"
                            "${NINO_CLIPS}/hello_therev3.mp3"
@@ -27,3 +28,9 @@ idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/ni
                            "${NINO_GESTURES}/flying_kiss.txt"
                            "${NINO_GESTURES}/squat.txt"
                        WHOLE_ARCHIVE)
+
+set(NINO_WAKE_MODEL "${CMAKE_SOURCE_DIR}/main/wake_word/ok_nino_large_v7_fp16.tflite")
+if(NOT EXISTS "${NINO_WAKE_MODEL}")
+    message(FATAL_ERROR "wake model missing: ${NINO_WAKE_MODEL}")
+endif()
+target_add_binary_data(${COMPONENT_LIB} "${NINO_WAKE_MODEL}" BINARY)

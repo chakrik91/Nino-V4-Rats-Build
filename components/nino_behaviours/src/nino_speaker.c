@@ -1,11 +1,14 @@
 #include "nino_speaker.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "minimp3.h"
 
 static const char *TAG = "speaker";
@@ -35,13 +38,31 @@ extern const uint8_t obstacle_mp3_end[] asm("_binary_obstacle_mp3_end");
 static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
 static esp_codec_dev_handle_t s_codec;
+static SemaphoreHandle_t s_lock;
+static volatile bool s_clip_playing;
 static bool s_ready;
 static bool s_open;
 static uint32_t s_open_rate;
 
+static void codec_lock(void)
+{
+    if (s_lock != NULL) {
+        xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    }
+}
+
+static void codec_unlock(void)
+{
+    if (s_lock != NULL) {
+        xSemaphoreGiveRecursive(s_lock);
+    }
+}
+
 static esp_err_t ensure_rate(uint32_t rate)
 {
+    codec_lock();
     if (s_open && s_open_rate == rate) {
+        codec_unlock();
         return ESP_OK;
     }
     if (s_open) {
@@ -57,6 +78,7 @@ static esp_err_t ensure_rate(uint32_t rate)
     };
     if (esp_codec_dev_open(s_codec, &fs) != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "codec open at %lu Hz failed", (unsigned long)rate);
+        codec_unlock();
         return ESP_FAIL;
     }
     if (esp_codec_dev_set_out_vol(s_codec, s_volume) != ESP_CODEC_DEV_OK) {
@@ -64,13 +86,18 @@ static esp_err_t ensure_rate(uint32_t rate)
     } else {
         s_applied = s_volume;
     }
+    if (esp_codec_dev_set_in_gain(s_codec, 24.0f) != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(TAG, "mic gain set failed");
+    }
     s_open = true;
     s_open_rate = rate;
+    codec_unlock();
     return ESP_OK;
 }
 
 static esp_err_t write_pcm(const uint8_t *pcm, uint32_t bytes, uint8_t channels)
 {
+    codec_lock();
     const void *data = pcm;
     uint32_t size = bytes;
     int16_t *stereo = NULL;
@@ -79,6 +106,7 @@ static esp_err_t write_pcm(const uint8_t *pcm, uint32_t bytes, uint8_t channels)
         size_t samples = bytes / sizeof(int16_t);
         stereo = malloc(samples * 2 * sizeof(int16_t));
         if (stereo == NULL) {
+            codec_unlock();
             return ESP_ERR_NO_MEM;
         }
         const int16_t *src = (const int16_t *)pcm;
@@ -90,11 +118,13 @@ static esp_err_t write_pcm(const uint8_t *pcm, uint32_t bytes, uint8_t channels)
         size = (uint32_t)(samples * 2 * sizeof(int16_t));
     } else if (channels != 2) {
         ESP_LOGW(TAG, "unsupported channel count %u", channels);
+        codec_unlock();
         return ESP_ERR_NOT_SUPPORTED;
     }
 
     int err = esp_codec_dev_write(s_codec, (void *)data, (int)size);
     free(stereo);
+    codec_unlock();
     if (err != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "speaker write failed");
         return ESP_FAIL;
@@ -221,7 +251,7 @@ esp_err_t nino_speaker_init(i2c_master_bus_handle_t bus)
     es8311_codec_cfg_t es_cfg = {
         .ctrl_if = ctrl,
         .gpio_if = gpio,
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
         .use_mclk = true,
         .pa_pin = NINO_PA_GPIO,
         .hw_gain = {
@@ -236,7 +266,7 @@ esp_err_t nino_speaker_init(i2c_master_bus_handle_t bus)
     }
 
     esp_codec_dev_cfg_t dev_cfg = {
-        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
+        .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
         .codec_if = codec_if,
         .data_if = data,
     };
@@ -244,6 +274,10 @@ esp_err_t nino_speaker_init(i2c_master_bus_handle_t bus)
     if (s_codec == NULL) {
         ESP_LOGE(TAG, "codec device failed");
         return ESP_FAIL;
+    }
+    s_lock = xSemaphoreCreateRecursiveMutex();
+    if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
     }
     s_ready = true;
     ESP_LOGI(TAG, "ES8311 ready, PA GPIO %d", (int)NINO_PA_GPIO);
@@ -261,15 +295,19 @@ esp_err_t nino_speaker_set_volume(int volume)
 
 void nino_speaker_apply(void)
 {
+    codec_lock();
     int volume = s_volume;
     if (!s_open || s_codec == NULL || volume == s_applied) {
+        codec_unlock();
         return;
     }
     if (esp_codec_dev_set_out_vol(s_codec, volume) != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "volume set failed");
+        codec_unlock();
         return;
     }
     s_applied = volume;
+    codec_unlock();
 }
 
 int nino_speaker_get_volume(void)
@@ -287,10 +325,13 @@ esp_err_t nino_speaker_open_pcm(uint32_t rate_hz)
 
 esp_err_t nino_speaker_write_pcm(const void *stereo_pcm, size_t bytes)
 {
+    codec_lock();
     if (!s_open || s_codec == NULL || stereo_pcm == NULL || bytes == 0) {
+        codec_unlock();
         return ESP_ERR_INVALID_STATE;
     }
     int err = esp_codec_dev_write(s_codec, (void *)stereo_pcm, (int)bytes);
+    codec_unlock();
     if (err != ESP_CODEC_DEV_OK) {
         return ESP_FAIL;
     }
@@ -299,12 +340,84 @@ esp_err_t nino_speaker_write_pcm(const void *stereo_pcm, size_t bytes)
 
 void nino_speaker_close_pcm(void)
 {
+    codec_lock();
     if (!s_open || s_codec == NULL) {
+        codec_unlock();
         return;
     }
     esp_codec_dev_close(s_codec);
     s_open = false;
     s_applied = -1;
+    codec_unlock();
+}
+
+bool nino_speaker_busy(void)
+{
+    return s_clip_playing;
+}
+
+esp_err_t nino_speaker_read_pcm(void *mono_pcm, size_t bytes, size_t *got)
+{
+    if (mono_pcm == NULL || got == NULL || bytes < sizeof(int16_t) || (bytes % sizeof(int16_t)) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *got = 0;
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    codec_lock();
+    bool opened = s_open;
+    uint32_t rate = s_open_rate;
+    codec_unlock();
+    if (!opened && ensure_rate(16000) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    if (!opened) {
+        rate = 16000;
+    }
+
+    size_t want = bytes / sizeof(int16_t);
+    size_t native = want;
+    if (rate > 16000) {
+        native = (want * rate) / 16000;
+    } else if (rate > 0 && rate < 16000) {
+        native = want;
+    }
+    if (native < 1) {
+        native = 1;
+    }
+    int16_t *stereo = malloc(native * 2 * sizeof(int16_t));
+    if (stereo == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    codec_lock();
+    int err = ESP_CODEC_DEV_WRONG_STATE;
+    if (s_open) {
+        err = esp_codec_dev_read(s_codec, stereo, (int)(native * 2 * sizeof(int16_t)));
+    }
+    rate = s_open_rate;
+    codec_unlock();
+    if (err != ESP_CODEC_DEV_OK) {
+        free(stereo);
+        return ESP_FAIL;
+    }
+
+    int16_t *mono = mono_pcm;
+    for (size_t i = 0; i < want; i++) {
+        size_t src = (rate <= 16000) ? i : (i * rate) / 16000;
+        if (src >= native) {
+            src = native - 1;
+        }
+        int32_t left = stereo[2 * src];
+        int32_t right = stereo[2 * src + 1];
+        int32_t la = left < 0 ? -left : left;
+        int32_t ra = right < 0 ? -right : right;
+        /* The ES8311 mic is one slot. Averaging it with a quiet slot halves the level. */
+        mono[i] = (int16_t)(la >= ra ? left : right);
+    }
+    free(stereo);
+    *got = want * sizeof(int16_t);
+    return ESP_OK;
 }
 
 esp_err_t nino_speaker_play(nino_clip_t clip)
@@ -339,7 +452,9 @@ esp_err_t nino_speaker_play(nino_clip_t clip)
     }
 
     ESP_LOGI(TAG, "play %s", name);
+    s_clip_playing = true;
     esp_err_t err = play_buffer(start, end);
+    s_clip_playing = false;
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "%s did not finish: %s", name, esp_err_to_name(err));
     }
