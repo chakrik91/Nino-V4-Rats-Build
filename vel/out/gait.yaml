@@ -1,0 +1,18 @@
+# Written by export_firmware_walk (old firmware walk); players read cycle_period.
+cycle_period: 0.600   # s per file (2 steps)
+rows: 60
+source: firmware
+ti: 0.6
+r: 0.1
+stride_mm: 15.0
+lift_mm: 50.0
+sway_mm: 25.0
+dip_mm: 25.0
+boff_ticks: -40
+sole_level_ticks: 40   # ankle trim = -boff + this, keeps the sole flat
+turn_boff_ticks: -14
+turn_left_rad: 0.1
+turn_right_rad: 0.069
+width_mm: 10.0
+yaw_trim_deg_per_cycle: -2.0   # front
+moving_speed: 200   # MX-28 register the hardware scripts set

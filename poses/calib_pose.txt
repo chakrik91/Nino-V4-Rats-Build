@@ -1,0 +1,27 @@
+# calib (from calib.bin)
+# 1 frames, motors 1-20, 1.1 s (converted from the V3 firmware .bin by convert_bin)
+
+frame 1
+delay_ms,1000
+pause_ms,50
+motor_id,position
+1,2048
+2,2048
+3,2048
+4,2048
+5,2164
+6,1930
+7,2048
+8,2048
+9,2048
+10,2048
+11,2048
+12,2048
+13,512
+14,512
+15,818
+16,205
+17,512
+18,512
+19,512
+20,512

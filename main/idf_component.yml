@@ -1,0 +1,7 @@
+dependencies:
+  idf: ">=5.5.3"
+  # Wi-Fi and BLE come from the ESP32-C6 on the dev kit, reached over SDIO
+  espressif/esp_wifi_remote: "1.6.5"
+  # 2.x uses the protocol shipped on this board's factory C6 firmware.
+  # Do not cross a Hosted major version without updating/testing both chips.
+  espressif/esp_hosted: "2.13.0"

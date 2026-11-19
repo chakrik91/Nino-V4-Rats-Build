@@ -1,0 +1,15 @@
+# Name,     Type, SubType,  Offset,   Size
+# Settings (Wi-Fi mode, home network, robot name, offsets, gains)
+nvs,        data, nvs,      0x9000,   0x6000
+otadata,    data, ota,      0xF000,   0x2000
+# Board identity (serial, PIN), written once by tools/provision.py. Never
+# move or resize: robots in the field keep their identity at this address.
+sirena_id,  data, nvs,      0x11000,  0x3000
+# Two app slots for signed OTA updates
+ota_0,      app,  ota_0,    0x20000,  0x400000
+ota_1,      app,  ota_1,    0x420000, 0x400000
+# Exported RL policy weights (Nino, Twist, Perro)
+policy,     data, 0x40,     0x820000, 0x400000
+coredump,   data, coredump, 0xC20000, 0x10000
+# Internal file storage; poses, songs and logs go on the SD card
+storage,    data, fat,      0xC30000, 0x3D0000

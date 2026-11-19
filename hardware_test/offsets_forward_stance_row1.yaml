@@ -1,0 +1,48 @@
+pose: knee_forward/stance.txt row 1
+servo_map: /home/velmugilan/nino/src/nino/config/servo_map.yaml
+joints:
+  l_ankle_roll:
+    id: 1
+    file_tick: 2048
+    final_tick: 2048
+    offset: 0
+  r_ankle_roll:
+    id: 2
+    file_tick: 2048
+    final_tick: 2048
+    offset: 0
+  l_ankle_pitch:
+    id: 3
+    file_tick: 2449
+    final_tick: 2449
+    offset: 0
+  r_ankle_pitch:
+    id: 4
+    file_tick: 1647
+    final_tick: 1647
+    offset: 0
+  l_knee:
+    id: 5
+    file_tick: 1188
+    final_tick: 1188
+    offset: 0
+  r_knee:
+    id: 6
+    file_tick: 2907
+    final_tick: 2907
+    offset: 0
+  l_hip_pitch:
+    id: 7
+    file_tick: 2507
+    final_tick: 2507
+    offset: 0
+  r_hip_pitch:
+    id: 8
+    file_tick: 1590
+    final_tick: 1590
+    offset: 0
+  l_hip_roll:
+    id: 9
+    file_tick: 2048
+    final_tick: 2048
+    offset: 0

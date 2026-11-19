@@ -1,0 +1,64 @@
+# Target: Waveshare ESP32-P4-Module-DEV-KIT
+CONFIG_IDF_TARGET="esp32p4"
+
+# The current dev kits are chip revision v1.3. IDF 5.5 builds for v3.1+ by default,
+# and those images will not boot on v1.x. Remove these two lines for v3.x boards.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+
+# Robot type: sets the BLE and hotspot name (Sirena-Nino-...) and the type the app sees.
+# Takes effect once sirena_profile is on this branch.
+CONFIG_SIRENA_ROBOT_NINO=y
+
+# Flash and partitions
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# 32 MB in-package PSRAM: camera, audio and network buffers live here
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+# 1 ms tick for the control loop
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# OTA rollback: a new image must mark itself valid or the bootloader reverts it
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Keep crash dumps in flash for later analysis
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# Radio: Wi-Fi and BLE come from the ESP32-C6 over SDIO (ESP-Hosted).
+# Pins and C6 reset (GPIO 54) use the ESP-Hosted defaults for this board layout.
+CONFIG_ESP_WIFI_REMOTE_LIBRARY_HOSTED=y
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
+CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+
+# BLE: NimBLE host on the P4, controller on the C6
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_DISABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_TRANSPORT_UART=n
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_ESP_WIFI_IRAM_OPT=n
+
+# ES8311 shares the sensor I2C master. The legacy I2C driver is gone on IDF 6.
+# CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
+
+# U2D2 on the USB host port. The adapter is often behind a hub.
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+
+# App audio is a WebSocket on the HTTP server. The NimBLE host stores Wi-Fi
+# credentials, so its stack is larger than the default.
+CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096

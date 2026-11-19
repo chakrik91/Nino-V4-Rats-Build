@@ -1,0 +1,3 @@
+dependencies:
+  # 1.3.4 still includes the legacy driver headers, which IDF 6 no longer provides.
+  espressif/esp_codec_dev: "1.6.2"

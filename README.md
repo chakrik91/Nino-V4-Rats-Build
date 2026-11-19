@@ -2,9 +2,11 @@
 
 Nino V3, the humanoid biped. The plan is RL walking and balance, with the proven LS6 gait kept as the fail-safe.
 
-**State (29 October 2026): folder layout only.** Every file on this branch is
-empty, so it does not build yet. The working reference is the `Perro` branch,
-which already has the shared core, a servo bus, a motion player and app control.
+**State (13 November 2026): board boot, speaker, I2C sensors, and the neutral servo pose.**
+`main` brings the board up. `nino_behaviours` plays the boot clip, then
+`sirena_dxl` pings the AX-18 and MX-28 servos and plays `txt/v3 neutral.txt`.
+Hello follows that pose. Touch and obstacle clips follow from the QT2120 and
+GP2Y0E03. Wi-Fi and the gait are still to come.
 
 ## Getting it to build
 
@@ -69,8 +71,9 @@ Bring in the shared core, then port the stand, sit and get-up moves and the LS6 
 | `sirena_link` | `Perro` | App control over Wi-Fi |
 | `sirena_locomotion` | `Perro` | Motion player |
 | `sirena_policy` | Placeholder | RL policy runner |
-| `nino_behaviours` | This branch | Nino's own code |
-| `sirena_safety`, `sirena_control`, `sirena_behaviour`, `sirena_telemetry`, `sirena_cloud`, `sirena_sensors` | Placeholders | Later phases |
+| `nino_behaviours` | This branch | Speaker clips and sensor reactions |
+| `sirena_sensors` | This branch | MPU9250, QT2120 and GP2Y0E03 on one I2C bus |
+| `sirena_safety`, `sirena_control`, `sirena_behaviour`, `sirena_telemetry`, `sirena_cloud` | Placeholders | Later phases |
 
 ## Rules
 
