@@ -21,6 +21,11 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
+#ifdef NINO_MEDIA_TLS
+#include "cam_stream.h"
+#include "esp_https_server.h"
+#endif
 
 static const char *TAG = "nino_http";
 
@@ -226,10 +231,14 @@ static void queue_note(httpd_handle_t hd, int fd, bool close_after, const char *
 
 void nino_http_ws_audio_send(const char *json)
 {
+#ifndef NINO_MEDIA_TLS
     if (s_server == NULL || s_audio_fd < 0 || json == NULL) {
         return;
     }
     queue_note(s_server, s_audio_fd, false, json);
+#else
+    (void)json;
+#endif
 }
 
 static esp_err_t ws_send_here(httpd_req_t *req, const char *msg)
@@ -255,6 +264,12 @@ static void http_close(httpd_handle_t hd, int sockfd)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
+#ifdef NINO_MEDIA_TLS
+    if (!nino_media_key_allows(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        return httpd_resp_send(req, NULL, 0);
+    }
+#endif
     nino_bot_info_t info;
     nino_bot_info(&info);
     char name[96];
@@ -537,6 +552,28 @@ static void handle_ws_text(httpd_req_t *req, const char *text)
         ws_send_here(req, "{\"ok\":false,\"error\":\"bad_cmd\"}");
         return;
     }
+    #ifdef NINO_MEDIA_TLS
+    if (strcmp(cmd, "state") == 0) {
+        char status[160];
+        nino_ws_status_json(status, sizeof status);
+        ws_send_here(req, strstr(status, "\"state\":\"idle\"") ?
+                         "{\"reply\":\"idle\"}" : "{\"reply\":\"draining\"}");
+        return;
+    }
+    if (strcmp(cmd, "finish") == 0) {
+        nino_ws_finish();
+        ws_send_here(req, "{\"reply\":\"finish\"}");
+        return;
+    }
+    if (strcmp(cmd, "volume") == 0) {
+        int percent = -1;
+        bool ok = json_int(text, "percent", &percent) && percent >= 0 &&
+                  percent <= 100 && nino_stream_set_volume(percent) == ESP_OK;
+        ws_send_here(req, ok ? "{\"reply\":\"volume\"}" :
+                              "{\"ok\":false,\"error\":\"invalid_volume\"}");
+        return;
+    }
+#endif
     if (strcmp(cmd, "ping") == 0) {
         ws_send_here(req, "{\"ok\":true}");
         return;
@@ -556,12 +593,16 @@ static void handle_ws_text(httpd_req_t *req, const char *text)
         } else if (err != ESP_OK) {
             ws_send_here(req, "{\"ok\":false,\"error\":\"not_ready\"}");
         } else {
-            ws_send_here(req, "{\"ok\":true,\"state\":\"buffering\"}");
+            ws_send_here(req, "{\"ok\":true,\"state\":\"buffering\",\"reply\":\"start\"}");
         }
         return;
     }
     if (strcmp(cmd, "pause") == 0) {
         nino_stream_pause();
+#ifdef NINO_MEDIA_TLS
+        ws_send_here(req, "{\"reply\":\"pause\"}");
+        return;
+#endif
         char msg[160];
         nino_ws_status_json(msg, sizeof msg);
         ws_send_here(req, msg);
@@ -569,6 +610,10 @@ static void handle_ws_text(httpd_req_t *req, const char *text)
     }
     if (strcmp(cmd, "resume") == 0) {
         nino_stream_resume();
+#ifdef NINO_MEDIA_TLS
+        ws_send_here(req, "{\"reply\":\"resume\"}");
+        return;
+#endif
         char msg[160];
         nino_ws_status_json(msg, sizeof msg);
         ws_send_here(req, msg);
@@ -576,7 +621,7 @@ static void handle_ws_text(httpd_req_t *req, const char *text)
     }
     if (strcmp(cmd, "stop") == 0) {
         nino_ws_stop();
-        ws_send_here(req, "{\"state\":\"idle\"}");
+        ws_send_here(req, "{\"state\":\"idle\",\"reply\":\"stop\"}");
         return;
     }
     ws_send_here(req, "{\"ok\":false,\"error\":\"bad_cmd\"}");
@@ -586,11 +631,23 @@ static esp_err_t ws_audio(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
     if (req->method == HTTP_GET) {
+#ifdef NINO_MEDIA_TLS
+        /* The handshake must carry the token from BLE pairing. ESP_FAIL closes the socket. */
+        if (!nino_media_key_allows(req)) {
+            ESP_LOGW(TAG, "media socket refused: no valid token");
+            return ESP_FAIL;
+        }
+#endif
         if (s_audio_fd >= 0 && s_audio_fd != fd) {
             queue_note(req->handle, fd, true, "{\"ok\":false,\"error\":\"busy\"}");
             return ESP_OK;
         }
         s_audio_fd = fd;
+        /* Each audio frame waits for a short reply. With Nagle on, that reply
+         * waits for the app's delayed ACK (about 100 ms), slower than the 80 ms
+         * of audio a frame carries, so the speaker ran dry between frames. */
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         return ESP_OK;
     }
 
@@ -637,6 +694,11 @@ static esp_err_t ws_audio(httpd_req_t *req)
         handle_ws_text(req, text);
     } else if (frame.type == HTTPD_WS_TYPE_BINARY) {
         esp_err_t feed = nino_ws_feed(buf, frame.len);
+        #ifdef NINO_MEDIA_TLS
+        if (feed == ESP_OK) {
+            ws_send_here(req, "{\"reply\":\"pcm\"}");
+        }
+#endif
         if (feed == ESP_ERR_NO_MEM) {
             ws_send_here(req, "{\"state\":\"backpressure\"}");
         } else if (feed != ESP_OK) {
@@ -660,7 +722,61 @@ esp_err_t nino_http_start(void)
     config.send_wait_timeout = 10;
     config.close_fn = http_close;
 
+    #ifdef NINO_MEDIA_TLS
+    /* Sirena Link's server on port 80 holds the default control port. */
+    config.ctrl_port = 32769;
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = 5;
+    config.keep_alive_interval = 2;
+    config.keep_alive_count = 3;
+    /* The robot's own key and certificate (nino_media_key.c). The phone pins
+     * the certificate and sends the token it got over BLE pairing. */
+    const uint8_t *cert = NULL;
+    const uint8_t *key = NULL;
+    size_t cert_len = 0;
+    size_t key_len = 0;
+    nino_media_key_cert(&cert, &cert_len);
+    nino_media_key_private(&key, &key_len);
+    if (cert_len == 0 || key_len == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    httpd_ssl_config_t tls = HTTPD_SSL_CONFIG_DEFAULT();
+    tls.httpd = config;
+    tls.port_secure = 7777;
+    tls.servercert = cert;
+    tls.servercert_len = cert_len;
+    tls.prvtkey_pem = key;
+    tls.prvtkey_len = key_len;
+    esp_err_t err = httpd_ssl_start(&s_server, &tls);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const httpd_uri_t media = {
+        .uri = "/ws", .method = HTTP_GET, .handler = ws_audio, .is_websocket = true,
+    };
+    err = httpd_register_uri_handler(s_server, &media);
+    const httpd_uri_t status = {
+        .uri = "/status", .method = HTTP_GET, .handler = status_get,
+    };
+    if (err == ESP_OK) {
+        err = httpd_register_uri_handler(s_server, &status);
+    }
+    if (err == ESP_OK && s_http_extra != NULL) {
+        err = cam_http_attach_snapshot(s_server, nino_media_key_allows);
+    }
+    if (err != ESP_OK) {
+        httpd_ssl_stop(s_server);
+        s_server = NULL;
+    }
+    return err;
+#else
+    /* Port 80 belongs to Sirena Link now, and an open media server would let
+     * anyone on the network use the speaker and camera. Media needs a robot
+     * identity built in (NINO_MEDIA_TLS_DIR). */
+    ESP_LOGW(TAG, "media server off: this build has no TLS identity");
+    return ESP_ERR_NOT_SUPPORTED;
     esp_err_t err = httpd_start(&s_server, &config);
+#endif
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP server: %s", esp_err_to_name(err));
         return err;

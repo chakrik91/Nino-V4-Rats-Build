@@ -1,0 +1,22 @@
+menu "Sirena robot profile"
+
+    choice SIRENA_ROBOT_TYPE
+        prompt "Robot type"
+        default SIRENA_ROBOT_NINO
+        help
+            Which robot this firmware runs on. The app uses it to open the right screens,
+            and it appears in the BLE name and the SA hotspot name.
+
+        config SIRENA_ROBOT_NINO
+            bool "Nino (biped)"
+        config SIRENA_ROBOT_PERRO
+            bool "Perro (robot dog)"
+        config SIRENA_ROBOT_TWIST
+            bool "Twist (quadruped)"
+        config SIRENA_ROBOT_ARM_S
+            bool "Arm-S (Robotic Arm V1)"
+        config SIRENA_ROBOT_ARM_B
+            bool "Arm-B (Robotic Arm V2)"
+    endchoice
+
+endmenu

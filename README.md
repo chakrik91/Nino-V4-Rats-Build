@@ -122,6 +122,9 @@ to a core yet; that doc lists the gaps.
 
 ## Docs
 
+On this branch: [docs/sirena-link.md](docs/sirena-link.md): the shared network, Sirena Link
+control, TLS media and the motion task from firmware 0.9, with hardware results.
+
 On `main`, in `docs/`:
 
 - `Nino System Atlas (Nino).html`: today's LS6 system: components, threads, ports, commands, issues.

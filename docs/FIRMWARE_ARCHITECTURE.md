@@ -1,5 +1,9 @@
 # NINO Home Bot — Firmware Architecture
 
+> From firmware 0.9 the network and the app channel are shared with Perro and
+> Twist. The BLE setup (`PROV_NINO`) and the open HTTP API on port 80 described
+> below are gone; see [sirena-link.md](sirena-link.md).
+
 Architecture of the ESP32-P4 firmware in `main/`, from reset through every onboard feature. The PC FastAPI server handles STT, LLM, face *recognition*, and TTS; this document focuses on what runs on the board.
 
 ---

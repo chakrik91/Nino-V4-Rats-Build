@@ -12,6 +12,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_err.h"
@@ -147,6 +148,9 @@ typedef struct {
     bool speed_only;
     bool sync_write;
     bool read_positions;
+    bool partial;      /* read: a servo that does not answer gets SIRENA_DXL_NO_ANSWER */
+    bool torque_write; /* speed holds 1 (on) or 0 (off) */
+    bool torque_read;  /* position gets 1, 0 or SIRENA_DXL_NO_ANSWER */
     uint16_t speed;
 } dxl_job_t;
 
@@ -154,6 +158,8 @@ static const char *TAG = "dxl";
 static ftdi_device_t s_ftdi;
 static QueueHandle_t s_jobs;
 static SemaphoreHandle_t s_done;
+/* One caller at a time: s_done and s_result belong to the job in flight. */
+static SemaphoreHandle_t s_submit;
 static TaskHandle_t s_client_task;
 static esp_err_t s_result;
 static bool s_started;
@@ -1082,6 +1088,22 @@ static esp_err_t run_read(const dxl_job_t *job)
     }
 
     sirena_dxl_goal_t *goals = (sirena_dxl_goal_t *)job->goals;
+    if (job->partial || job->torque_read) {
+        size_t answered = 0;
+        const uint8_t addr = job->torque_read ? DXL_TORQUE_ENABLE_ADDR : DXL_PRESENT_POSITION_ADDR;
+        for (size_t i = 0; i < job->count; i++) {
+            uint16_t value = 0;
+            if (servo_bus_ready() && read16(&s_ftdi, goals[i].id, addr, &value) &&
+                (job->torque_read || value <= joint_limit(goals[i].id))) {
+                /* Torque Enable is one byte; the second is the LED. */
+                goals[i].position = job->torque_read ? (value & 0xFF ? 1 : 0) : value;
+                answered++;
+            } else {
+                goals[i].position = SIRENA_DXL_NO_ANSWER;
+            }
+        }
+        return answered > 0 ? ESP_OK : ESP_FAIL;
+    }
     for (size_t i = 0; i < job->count; i++) {
         uint16_t position = 0;
         if (!servo_bus_ready() || !read16(&s_ftdi, goals[i].id, DXL_PRESENT_POSITION_ADDR, &position)) {
@@ -1108,6 +1130,15 @@ static esp_err_t run_goals(const dxl_job_t *job)
     for (size_t i = 0; i < job->count; i++) {
         if (!servo_bus_ready()) {
             break;
+        }
+        if (job->torque_write) {
+            if (write8_wait(&s_ftdi, job->goals[i].id, DXL_TORQUE_ENABLE_ADDR,
+                            job->speed ? DXL_TORQUE_ON : DXL_TORQUE_OFF)) {
+                sent++;
+            } else {
+                ESP_LOGW(TAG, "id %u did not take torque %s", job->goals[i].id, job->speed ? "on" : "off");
+            }
+            continue;
         }
         if (move_one(&s_ftdi, job->goals[i].id, job->goals[i].position, job->speed, job->speed_only)) {
             sent++;
@@ -1203,7 +1234,7 @@ static void usb_client_task(void *arg)
     while (true) {
         dxl_job_t job;
         if (xQueueReceive(s_jobs, &job, 0) == pdTRUE) {
-            if (job.read_positions) {
+            if (job.read_positions || job.torque_read) {
                 s_result = run_read(&job);
             } else if (job.sync_write) {
                 s_result = run_sync(&job);
@@ -1227,7 +1258,8 @@ esp_err_t sirena_dxl_start(void)
     s_ftdi.control_interface_number = 0xFF;
     s_jobs = xQueueCreate(1, sizeof(dxl_job_t));
     s_done = xSemaphoreCreateBinary();
-    if (s_jobs == NULL || s_done == NULL) {
+    s_submit = xSemaphoreCreateMutex();
+    if (s_jobs == NULL || s_done == NULL || s_submit == NULL) {
         if (s_jobs != NULL) {
             vQueueDelete(s_jobs);
             s_jobs = NULL;
@@ -1265,14 +1297,12 @@ esp_err_t sirena_dxl_start(void)
     return ESP_OK;
 }
 
-static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms,
-                            bool goals_only, bool speed_only, bool sync_write, bool read_positions,
-                            uint16_t speed)
+static esp_err_t submit(const dxl_job_t *job)
 {
-    if (!s_started || s_jobs == NULL || s_done == NULL) {
+    if (!s_started || s_jobs == NULL || s_done == NULL || s_submit == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (goals == NULL || count == 0) {
+    if (job->goals == NULL || job->count == 0) {
         return ESP_ERR_INVALID_ARG;
     }
     if (xTaskGetCurrentTaskHandle() == s_client_task) {
@@ -1287,6 +1317,24 @@ static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    /* A slow job (the boot pose) can hold the bus for seconds. */
+    if (xSemaphoreTake(s_submit, pdMS_TO_TICKS(job->timeout_ms + 1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_ERR_TIMEOUT;
+    if (xQueueSend(s_jobs, job, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        /* The client task always gives this semaphore when the job returns. */
+        xSemaphoreTake(s_done, portMAX_DELAY);
+        result = s_result;
+    }
+    xSemaphoreGive(s_submit);
+    return result;
+}
+
+static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms,
+                            bool goals_only, bool speed_only, bool sync_write, bool read_positions,
+                            uint16_t speed)
+{
     dxl_job_t job = {
         .goals = goals,
         .count = count,
@@ -1297,13 +1345,7 @@ static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32
         .read_positions = read_positions,
         .speed = speed,
     };
-    if (xQueueSend(s_jobs, &job, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    /* The client task always gives this semaphore when the job returns. */
-    xSemaphoreTake(s_done, portMAX_DELAY);
-    return s_result;
+    return submit(&job);
 }
 
 esp_err_t sirena_dxl_ping_and_pose(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
@@ -1334,4 +1376,31 @@ esp_err_t sirena_dxl_sync_move(const sirena_dxl_goal_t *goals, size_t count, uin
 esp_err_t sirena_dxl_read_positions(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
 {
     return submit_job(goals, count, timeout_ms, true, false, false, true, 0);
+}
+
+esp_err_t sirena_dxl_read_some(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
+{
+    dxl_job_t job = {
+        .goals = goals, .count = count, .timeout_ms = timeout_ms,
+        .goals_only = true, .read_positions = true, .partial = true,
+    };
+    return submit(&job);
+}
+
+esp_err_t sirena_dxl_torque(const sirena_dxl_goal_t *goals, size_t count, bool on, uint32_t timeout_ms)
+{
+    dxl_job_t job = {
+        .goals = goals, .count = count, .timeout_ms = timeout_ms,
+        .goals_only = true, .torque_write = true, .speed = on ? 1 : 0,
+    };
+    return submit(&job);
+}
+
+esp_err_t sirena_dxl_read_torque(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
+{
+    dxl_job_t job = {
+        .goals = goals, .count = count, .timeout_ms = timeout_ms,
+        .goals_only = true, .torque_read = true,
+    };
+    return submit(&job);
 }

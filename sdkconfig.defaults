@@ -7,7 +7,6 @@ CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_100=y
 
 # Robot type: sets the BLE and hotspot name (Sirena-Nino-...) and the type the app sees.
-# Takes effect once sirena_profile is on this branch.
 CONFIG_SIRENA_ROBOT_NINO=y
 
 # Flash and partitions
@@ -60,6 +59,7 @@ CONFIG_USB_HOST_HUBS_SUPPORTED=y
 # App audio is a WebSocket on the HTTP server. The NimBLE host stores Wi-Fi
 # credentials, so its stack is larger than the default.
 CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
@@ -96,3 +96,14 @@ CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
 CONFIG_NINO_SERVER_PORT=8000
 CONFIG_NINO_REMOTE_PORT=8000
 CONFIG_NINO_LOCAL_PORT=8000
+
+# Network shared with Perro and Twist (sirena_net): the SA hotspot needs the
+# soft-AP, and Sirena Link sends its info frame after the WebSocket handshake.
+# The dev kit C6 runs the factory firmware: BLE controller enabled at boot.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+CONFIG_WIFI_RMT_SOFTAP_SUPPORT=y
+CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
+CONFIG_SIRENA_NET_C6_LEGACY_FIRMWARE=y
+CONFIG_SIRENA_NET_SA_CHANNEL=1
+CONFIG_SIRENA_NET_SA_MAX_CLIENTS=2
+CONFIG_SIRENA_NET_SA_PASSWORD="hello123"

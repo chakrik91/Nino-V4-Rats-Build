@@ -1,0 +1,38 @@
+menu "Sirena network"
+
+    config SIRENA_NET_C6_LEGACY_FIRMWARE
+        bool "Use the factory C6 boot-enabled BLE controller"
+        default n
+        help
+            For the Waveshare factory C6 firmware: the controller is already
+            enabled at boot and firmware-version/controller lifecycle RPCs are
+            unavailable. Use Hosted VHCI directly. Disable after upgrading to
+            firmware that requires explicit controller init/enable (2.5.2+).
+
+    config SIRENA_NET_HN_TIMEOUT_MS
+        int "Home network connection deadline (ms)"
+        range 3000 120000
+        default 30000
+
+    config SIRENA_NET_HN_ATTEMPTS
+        int "Home network connection attempts per deadline"
+        range 1 10
+        default 3
+
+    config SIRENA_NET_SA_PASSWORD
+        string "SA hotspot password"
+        default "sirenarobot"
+        help
+            WPA2 password for the robot's own hotspot (SA mode). At least 8 characters.
+
+    config SIRENA_NET_SA_CHANNEL
+        int "SA hotspot channel"
+        range 1 13
+        default 6
+
+    config SIRENA_NET_SA_MAX_CLIENTS
+        int "Maximum devices on the SA hotspot"
+        range 1 10
+        default 4
+
+endmenu

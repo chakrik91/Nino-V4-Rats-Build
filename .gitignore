@@ -16,8 +16,9 @@
 # Log files
 *.log
 
-# Build artifacts and directories
+# Build artifacts and directories (TLS builds embed a robot's private key)
 **/build/
+build-*/
 build/
 *.o
 *.a

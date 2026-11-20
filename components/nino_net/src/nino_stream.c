@@ -54,6 +54,7 @@ static size_t s_fill;
 static uint32_t s_ws_rate;
 static int s_ws_channels = 1;
 static bool s_ws_primed;
+static bool s_ws_finished;
 static uint32_t s_played;
 static int64_t s_status_us;
 
@@ -393,6 +394,7 @@ esp_err_t nino_ws_start(uint32_t rate, int channels, int bits)
     s_fill = 0;
     s_played = 0;
     s_ws_primed = false;
+    s_ws_finished = false;
     s_ws_rate = rate;
     s_ws_channels = channels;
     s_user_paused = false;
@@ -446,6 +448,16 @@ esp_err_t nino_ws_feed(const uint8_t *pcm, size_t len)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     return ESP_ERR_NO_MEM;
+}
+
+void nino_ws_finish(void)
+{
+    if (take()) {
+        if (s_owner == STREAM_WS) {
+            s_ws_finished = true;
+        }
+        give();
+    }
 }
 
 void nino_ws_stop(void)
@@ -583,7 +595,7 @@ bool nino_net_pump(void)
         }
     } else if (!s_user_paused && s_owner == STREAM_WS && s_ws_rate > 0 && s_cap > 0) {
         size_t cushion = s_ws_rate / 10;
-        if (!s_ws_primed && s_fill >= cushion) {
+        if (!s_ws_primed && (s_fill >= cushion || s_ws_finished)) {
             s_ws_primed = true;
         }
         if (s_ws_primed && s_fill > 0) {
@@ -593,6 +605,11 @@ bool nino_net_pump(void)
             s_played += (uint32_t)samples;
         } else if (s_ws_primed && s_fill == 0) {
             s_ws_primed = false;
+            if (s_ws_finished) {
+                s_owner = STREAM_NONE;
+                do_close = true;
+                send_status = true;
+            }
         }
     }
 

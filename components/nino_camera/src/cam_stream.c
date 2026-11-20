@@ -316,6 +316,26 @@ static esp_err_t jpg_get(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)buf, len);
 }
 
+static bool (*s_snapshot_allowed)(httpd_req_t *req);
+
+static esp_err_t snapshot_get(httpd_req_t *req)
+{
+    if (s_snapshot_allowed != NULL && !s_snapshot_allowed(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        return httpd_resp_send(req, NULL, 0);
+    }
+    return jpg_get(req);
+}
+
+esp_err_t cam_http_attach_snapshot(void *server, bool (*allowed)(httpd_req_t *req))
+{
+    s_snapshot_allowed = allowed;
+    const httpd_uri_t snapshot = {
+        .uri = "/snapshot.jpg", .method = HTTP_GET, .handler = snapshot_get,
+    };
+    return httpd_register_uri_handler(server, &snapshot);
+}
+
 static esp_err_t stream_get(httpd_req_t *req)
 {
     static const char *boundary = "imx219";
