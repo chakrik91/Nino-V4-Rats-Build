@@ -1,7 +1,7 @@
 # Sirena ESP32-P4 robot firmware
 cmake_minimum_required(VERSION 3.16)
 
-set(PROJECT_VER "0.9.1")
+set(PROJECT_VER "0.8.7")
 
 # Provisioned robots keep their serial at this address; moving it would lose it.
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/partitions.csv" sirena_id_row REGEX "^sirena_id,")

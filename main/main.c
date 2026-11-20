@@ -1,9 +1,8 @@
 /*
  * Sirena ESP32-P4 robot firmware: entry point for Nino.
  *
- * Brings the board up, starts the network shared with Perro and Twist
- * (sirena_net: BLE setup, SA hotspot or home Wi-Fi), then the robot: the body,
- * the Sirena Link control channel, media and voice (nino_behaviours).
+ * Brings the board up and reports what it found. Network, the control channel,
+ * and the robot body start here as those components land on this branch.
  */
 #include <inttypes.h>
 
@@ -16,11 +15,10 @@
 #include "esp_ota_ops.h"
 #include "esp_psram.h"
 #include "nvs_flash.h"
-#include "sirena_net.h"
 
 static const char *TAG = "sirena";
 
-/* nino_behaviours overrides this to start the body, Sirena Link, media and voice. */
+/* nino_behaviours overrides this to start the body (servos, gaits). */
 __attribute__((weak)) esp_err_t sirena_robot_start(void)
 {
     return ESP_OK;
@@ -64,14 +62,7 @@ void app_main(void)
     /* Boot got this far, so keep this image. Later phases move this after a full self-check. */
     esp_ota_mark_app_valid_cancel_rollback();
 
-    /* Wi-Fi and BLE come from the C6. A C6 that does not answer leaves the
-     * robot without a network, but the body and the USB console still work. */
-    esp_err_t err = sirena_net_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "network start failed: %s", esp_err_to_name(err));
-    }
-
-    err = sirena_robot_start();
+    esp_err_t err = sirena_robot_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "robot start failed: %s", esp_err_to_name(err));
     }

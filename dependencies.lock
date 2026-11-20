@@ -388,9 +388,9 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 5.5.6
+    version: 6.0.2
   mushbraindave/esp_cam_sensor_imx:
-    component_hash: 0b563f169be4677e0a78a74646144154601ea425160b173d217eab57c5496040
+    component_hash: 95aa08ff81e3962567690745b5c8a606c24e132e80f97b18f7ed30ed93ee354e
     dependencies:
     - name: espressif/esp_cam_sensor
       registry_url: https://components.espressif.com
@@ -404,7 +404,7 @@ dependencies:
       type: service
     targets:
     - esp32p4
-    version: 0.4.0
+    version: 0.3.0
 direct_dependencies:
 - espressif/esp-sr
 - espressif/esp-tflite-micro
@@ -418,6 +418,6 @@ direct_dependencies:
 - espressif/usb
 - idf
 - mushbraindave/esp_cam_sensor_imx
-manifest_hash: 608e7723e3833a40eab63b5234e7097e44f0dd4c5f7752871b2d795604e32dee
+manifest_hash: 8e425eae1e0a393833ec8ef4c799c7e3004b6ec2728bed7463dd13db8beb4c6d
 target: esp32p4
-version: 2.0.0
+version: 3.0.0

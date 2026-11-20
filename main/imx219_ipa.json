@@ -1,294 +1,224 @@
 {
-  "version": 1,
-  "IMX219": {
-    "adn": {
-      "//": "Bilateral denoise, keyed on total gain. The IMX219's 1.12 um pixel is noisier than the IMX708's at equal gain, so the top of the ladder is a little stronger than that sensor's.",
-      "bf": [
-        {
-          "gain": 1,
-          "param": {
-            "level": 3,
-            "matrix": [
-              1,
-              2,
-              1,
-              2,
-              4,
-              2,
-              1,
-              2,
-              1
+    "version": 1,
+    "IMX219":
+    {
+        "adn": {
+            "//": "Bilateral denoise, keyed on total gain. The IMX219's 1.12 um pixel is noisier than the IMX708's at equal gain, so the top of the ladder is a little stronger than that sensor's.",
+            "bf":
+            [
+                {
+                    "gain": 1,
+                    "param": {
+                        "level": 3,
+                        "matrix":
+                        [
+                            1, 2, 1,
+                            2, 4, 2,
+                            1, 2, 1
+                        ]
+                    }
+                },
+                {
+                    "gain": 4,
+                    "param": {
+                        "level": 6,
+                        "matrix":
+                        [
+                            1, 2, 1,
+                            2, 4, 2,
+                            1, 2, 1
+                        ]
+                    }
+                },
+                {
+                    "gain": 8,
+                    "param": {
+                        "level": 9,
+                        "matrix":
+                        [
+                            1, 2, 1,
+                            2, 4, 2,
+                            1, 2, 1
+                        ]
+                    }
+                }
             ]
-          }
         },
+        "agc":
         {
-          "gain": 4,
-          "param": {
-            "level": 6,
-            "matrix": [
-              1,
-              2,
-              1,
-              2,
-              4,
-              2,
-              1,
-              2,
-              1
+            "exposure":
+            {
+                "frame_delay": 2,
+                "adjust_delay": 0
+            },
+            "gain":
+            {
+                "//max": "10.667x, not the IMX708's 16x. This is the sensor's real ceiling: analog gain is 256/(256-code) with code capped at 232, so the driver's gain menu ends at 10667 milli-units. Asking for more than the menu's last entry only pins the AE at that entry while it still believes it has headroom, which reads as an AE that has stopped responding.",
+                "min_step": 0.0001,
+                "frame_delay": 2,
+                "max": 10.667
+            },
+            "//anti_flicker": "50 Hz mains (India). AE picks exposures that are whole multiples of 1/100 s. At 18.904 us line time that is 529.0 lines, so the legal steps are 529, 1058 and 1587. 2116 is above the 1759 ceiling. Was 60 Hz, which forced 1/120 s steps under 50 Hz lighting.",
+            "anti_flicker":
+            {
+                "mode": "full",
+                "ac_freq": 50
+            },
+            "f_n0": 1,
+            "luma_adjust":
+            {
+                "target_low": 40,
+                "target_high": 110,
+                "target": 72,
+                "low_threshold": 30,
+                "low_regions": 10,
+                "high_threshold": 220,
+                "high_regions": 10,
+                "weight":
+                [
+                    1, 1, 1, 1, 1,
+                    1, 2, 2, 2, 1,
+                    1, 2, 4, 2, 1,
+                    1, 2, 2, 2, 1,
+                    1, 1, 1, 1, 1
+                ]
+            },
+            "mode": "light_threshold_priority",
+            "high_light_priority":
+            {
+                "low_threshold": 120,
+                "high_threshold": 180,
+                "weight_offset": 5,
+                "luma_offset": 5
+            },
+            "low_light_priority":
+            {
+                "low_threshold": 40,
+                "high_threshold": 80,
+                "weight_offset": 10,
+                "luma_offset": 10
+            },
+            "light_threshold_priority_use_env_luma": true,
+            "light_threshold_priority":
+            [
+                { "env_luma_threshold": 150, "weight_offset": 5 },
+                { "env_luma_threshold": 180, "weight_offset": 10 },
+                { "env_luma_threshold": 200, "weight_offset": 15 },
+                { "env_luma_threshold": 220, "weight_offset": 20 },
+                { "env_luma_threshold": 240, "weight_offset": 25 }
             ]
-          }
         },
-        {
-          "gain": 8,
-          "param": {
-            "level": 9,
-            "matrix": [
-              1,
-              2,
-              1,
-              2,
-              4,
-              2,
-              1,
-              2,
-              1
+        "aen": {
+            "gamma":
+            {
+                "use_gamma_param": true,
+                "luma_env": "ae.luma.avg",
+                "luma_min_step": 16.0,
+                "table":
+                [
+                    {
+                        "luma": 71.1,
+                        "gamma_param": 1.0
+                    }
+                ]
+            },
+            "sharpen":
+            [
+                {
+                    "gain": 1,
+                    "param": {
+                        "h_thresh": 255,
+                        "l_thresh": 255,
+                        "h_coeff": 0.0,
+                        "m_coeff": 0.0,
+                        "matrix":
+                        [
+                            0, 0, 0,
+                            0, 1, 0,
+                            0, 0, 0
+                        ]
+                    }
+                }
+            ],
+            "contrast":
+            [
+                {
+                    "gain": 1,
+                    "value": 128
+                }
             ]
-          }
-        }
-      ]
-    },
-    "agc": {
-      "exposure": {
-        "frame_delay": 2,
-        "adjust_delay": 0
-      },
-      "gain": {
-        "//max": "10.667x, not the IMX708's 16x. This is the sensor's real ceiling: analog gain is 256/(256-code) with code capped at 232, so the driver's gain menu ends at 10667 milli-units. Asking for more than the menu's last entry only pins the AE at that entry while it still believes it has headroom, which reads as an AE that has stopped responding.",
-        "min_step": 0.0001,
-        "frame_delay": 2,
-        "max": 10.667
-      },
-      "//anti_flicker": "60 Hz mains. MEASURED consequence on the 1640x1232 mode (2026-09-01): the AE only picks exposures that are whole multiples of 1/120 s, which at this mode's 18.904 us line time is 440.8 lines - so the legal exposures are 441, 882, 1322 and 1763 lines. The fourth is 1763, four lines ABOVE the 1759 ceiling (VTS 1763 - 4), so it can never be taken and AE pins at 1322 lines with a third of a stop it is not allowed to use. Combined with this sensor's 10.667x gain ceiling that is what a dim-room frame runs into. Setting mode to off recovers the third of a stop at the cost of banding under mains lighting; raising VTS recovers it at the cost of frame rate. Neither is the right default.",
-      "anti_flicker": {
-        "mode": "full",
-        "ac_freq": 50
-      },
-      "f_n0": 1,
-      "luma_adjust": {
-        "target_low": 80,
-        "target_high": 190,
-        "target": 140,
-        "low_threshold": 30,
-        "low_regions": 10,
-        "high_threshold": 220,
-        "high_regions": 10,
-        "weight": [
-          0,
-          1,
-          1,
-          1,
-          0,
-          1,
-          2,
-          2,
-          2,
-          1,
-          1,
-          2,
-          4,
-          2,
-          1,
-          1,
-          2,
-          2,
-          2,
-          1,
-          0,
-          1,
-          1,
-          1,
-          0
-        ]
-      },
-      "mode": "low_light_priority",
-      "high_light_priority": {
-        "low_threshold": 120,
-        "high_threshold": 180,
-        "weight_offset": 5,
-        "luma_offset": 5
-      },
-      "low_light_priority": {
-        "low_threshold": 40,
-        "high_threshold": 80,
-        "weight_offset": 10,
-        "luma_offset": 10
-      },
-      "//ac_freq": "50 Hz mains (India). Legal exposures become multiples of 1/100 s = 529 lines: 529, 1058, 1587 - so the AE can now reach 1587 lines instead of 1322."
-    },
-    "aen": {
-      "gamma": {
-        "use_gamma_param": true,
-        "luma_env": "ae.luma.avg",
-        "luma_min_step": 16,
-        "table": [
-          {
-            "luma": 71.1,
-            "gamma_param": 0.62
-          }
-        ]
-      },
-      "sharpen": [
-        {
-          "gain": 1,
-          "param": {
-            "h_thresh": 56,
-            "l_thresh": 10,
-            "h_coeff": 0.4,
-            "m_coeff": 0.6,
-            "matrix": [
-              1,
-              2,
-              1,
-              2,
-              2,
-              2,
-              1,
-              2,
-              1
-            ]
-          }
         },
+        "ian":
         {
-          "gain": 8,
-          "param": {
-            "h_thresh": 80,
-            "l_thresh": 24,
-            "h_coeff": 0.25,
-            "m_coeff": 0.35,
-            "matrix": [
-              1,
-              2,
-              1,
-              2,
-              2,
-              2,
-              1,
-              2,
-              1
-            ]
-          }
-        }
-      ],
-      "contrast": [
+            "luma":
+            {
+                "ae":
+                {
+                    "weight":
+                    [
+                        1, 1, 1, 1, 1,
+                        1, 2, 2, 2, 1,
+                        1, 2, 4, 2, 1,
+                        1, 2, 2, 2, 1,
+                        1, 1, 1, 1, 1
+                    ]
+                }
+            }
+        },
+        "awb":
         {
-          "gain": 1,
-          "value": 130
-        }
-      ]
-    },
-    "ian": {
-      "luma": {
-        "ae": {
-          "weight": [
-            0,
-            1,
-            1,
-            1,
-            0,
-            1,
-            2,
-            2,
-            2,
-            1,
-            1,
-            2,
-            4,
-            2,
-            1,
-            1,
-            2,
-            2,
-            2,
-            1,
-            0,
-            1,
-            1,
-            1,
-            0
-          ]
-        }
-      }
-    },
-    "awb": {
-      "//range": "Deliberately wider than the IMX708's rg/bg bounds. Those were narrowed around a white point measured on THAT module; reusing them here would be a guess that fails in the worse direction - if no pixel falls inside the box, min_counted is never reached and AWB simply never updates, which presents as a colour cast rather than as a broken config. Narrow these once an IMX219 white point has actually been measured.",
-      "model": 0,
-      "min_counted": 300,
-      "min_red_gain_step": 0.05,
-      "min_blue_gain_step": 0.05,
-      "red_gain_scale": 1.07,
-      "blue_gain_scale": 1.09,
-      "range": {
-        "green": {
-          "min": 40,
-          "max": 235
+            "//range": "Deliberately wider than the IMX708's rg/bg bounds. Those were narrowed around a white point measured on THAT module; reusing them here would be a guess that fails in the worse direction - if no pixel falls inside the box, min_counted is never reached and AWB simply never updates, which presents as a colour cast rather than as a broken config. Narrow these once an IMX219 white point has actually been measured.",
+            "model": 0,
+            "min_counted": 1000,
+            "min_red_gain_step": 0.5,
+            "min_blue_gain_step": 0.5,
+            "red_gain_scale": 1.0,
+            "blue_gain_scale": 1.0,
+            "range":
+            {
+                "green": { "max": 220, "min": 180 },
+                "rg":    { "max": 1.2000, "min": 0.3000 },
+                "bg":    { "max": 1.2000, "min": 0.3000 }
+            },
+            "green_luma_env": "ae.luma.avg",
+            "green_luma_init": 200,
+            "green_luma_step_ratio": 0.3
         },
-        "rg": {
-          "max": 1.2,
-          "min": 0.3
-        },
-        "bg": {
-          "max": 1.2,
-          "min": 0.3
+        "acc": {
+            "saturation":
+            [
+                {
+                    "color_temp": 0,
+                    "value": 110
+                }
+            ],
+            "//ccm": "TEST 1: identity CCM, AWB scales 1.0, sharpen off. AE and saturation left as they were so this only tests color.",
+            "ccm":
+            {
+                "low_luma":
+                {
+                    "luma_env": "ae.luma.avg",
+                    "threshold": 28,
+                    "matrix":
+                    [
+                        1.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0,
+                        0.0, 0.0, 1.0
+                    ]
+                },
+                "table":
+                [
+                    {
+                        "color_temp": 2860,
+                        "matrix":
+                        [
+                            1.0, 0.0, 0.0,
+                            0.0, 1.0, 0.0,
+                            0.0, 0.0, 1.0
+                        ]
+                    }
+                ]
+            }
         }
-      },
-      "green_luma_env": "ae.luma.avg",
-      "green_luma_init": 200,
-      "green_luma_step_ratio": 0.3,
-      "//green": "Window of raw green values that count as possible white. Was 180-220: in an ordinary room almost nothing reaches that before gamma, min_counted was never met, and AWB never ran - the image kept the sensor green bias (measured R/G 0.80, B/G 0.73 on a white desk, 2026-11-18).",
-      "//step": "Was 0.5: gains could only move in half steps, so AWB parked short of neutral (desk R/G 0.89, B/G 0.87 after pass 1). 0.05 as in the esp_ipa example.",
-      "//scale": "Trim for a steady green residual after AWB converges, office LED light, 2026-11-18. Pass 2 (no trim): greys R/G 0.918, B/G 0.904. Pass 3 (1.12/1.14): 1.030/1.032, slight magenta. 1.07/1.09 splits the difference in linear light."
-    },
-    "acc": {
-      "saturation": [
-        {
-          "color_temp": 0,
-          "value": 128
-        }
-      ],
-      "//ccm": "Not a colour-chart calibration (none has been measured for this IMX219 module). This is a luma-preserving saturation matrix, s*I + (1-s)*[luma weights], s=1.5, so neutral greys stay neutral and only chroma is lifted. The low_luma matrix stays identity so dark, noisy frames are not amplified. Replace with a measured CCM if a colour chart becomes available.",
-      "ccm": {
-        "low_luma": {
-          "luma_env": "ae.luma.avg",
-          "threshold": 28,
-          "matrix": [
-            1,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            1
-          ]
-        },
-        "table": [
-          {
-            "color_temp": 0,
-            "matrix": [
-              1.3505,
-              -0.2935,
-              -0.057,
-              -0.1495,
-              1.2065,
-              -0.057,
-              -0.1495,
-              -0.2935,
-              1.443
-            ]
-          }
-        ]
-      }
     }
-  }
 }

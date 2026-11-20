@@ -1,3 +1,2 @@
-idf_component_register(SRCS "src/profile.c"
-                       INCLUDE_DIRS "include"
-                       PRIV_REQUIRES esp_hw_support esp_partition nvs_flash log)
+# Sources are added as this component is built out.
+idf_component_register(INCLUDE_DIRS "include")

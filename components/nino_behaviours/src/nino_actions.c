@@ -1,9 +1,5 @@
 /*
- * Nino's motion: pose files in txt/ and poses/, the walk, the clip and live
- * streaming, played by one motion task. Sirena Link (nino_link.c) and the
- * serial console only queue requests; nothing else drives the servos while
- * the task runs an action.
- *
+ * Pose files in txt/ played from the serial monitor.
  * "bow" plays txt/v3 bow.txt. Each delay is a min-jerk ease, one sync-write
  * of every servo at 100 Hz, then that frame's pause. Moving speed stays 0
  * so the stream sets the pace, the same way vel/nino_hw.py plays a file.
@@ -16,10 +12,8 @@
 #include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
 
@@ -31,7 +25,6 @@
 #include "nino_net.h"
 #include "nino_speaker.h"
 #include "sirena_dxl.h"
-#include "sirena_link.h"
 
 extern const uint8_t nino_bow_start[] asm("_binary_v3_bow_txt_start");
 extern const uint8_t nino_bow_end[] asm("_binary_v3_bow_txt_end");
@@ -118,45 +111,12 @@ static size_t s_frame_count;
 static uint16_t s_walk[NINO_WALK_MAX][NINO_JOINTS];
 static size_t s_walk_count;
 static char s_walk_text[512];
-static volatile bool s_accept_stop;
-static volatile bool s_stop;
+static bool s_accept_stop;
+static bool s_stop;
+static char s_typed[16];
+static size_t s_typed_len;
 
-/* The pose last sent to the servos, so a stream or a joints read during an
- * action does not have to ask the bus. */
-static uint16_t s_pose_now[NINO_JOINTS];
-static volatile bool s_pose_known;
-
-static volatile bool s_busy;           /* an action owns the servos */
-static volatile bool s_relaxed;        /* arms and head have torque off */
-static volatile uint8_t s_speed = 100; /* percent: frame times are stretched by 100/speed */
-static volatile bool s_neutral_after;  /* stop, then go to neutral */
-
-/* The clip: frames sent over Sirena Link, rows of "move_ms,hold_ms,20 ticks". */
-#define NINO_CLIP_MAX 2000
-static nino_frame_t *s_clip;
-static size_t s_clip_count;
-static bool s_clip_loop;
-
-/* Live goals from Studio. The motion task eases toward the latest one. */
-static portMUX_TYPE s_stream_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint16_t s_stream_goal[NINO_JOINTS];
-static uint16_t s_stream_ms;
-static bool s_stream_new;
-
-typedef enum {
-    MOTION_PLAY,    /* index into s_actions */
-    MOTION_WALK,
-    MOTION_CLIP,
-    MOTION_NEUTRAL,
-} motion_kind_t;
-
-typedef struct {
-    motion_kind_t kind;
-    size_t index;
-} motion_request_t;
-
-static QueueHandle_t s_requests;
-
+static int read_key(void);
 static bool poll_stop(void);
 
 static bool parse_speaker_volume(const char *line, int *volume)
@@ -200,7 +160,7 @@ static bool same_text(const char *typed, const char *name)
 static void list_actions(void)
 {
     ESP_LOGI(TAG, "actions: both arms wave, bow, clap, clap_sim, flex, flying kiss, forward getup, genact 3, intentional fall, neutral, sit sleep, squat, stand to sit, walk front");
-    ESP_LOGI(TAG, "stop ends any action; walk front then returns to neutral");
+    ESP_LOGI(TAG, "stop ends walk front and returns to neutral");
     ESP_LOGI(TAG, "speaker volume <0-100> sets the speaker level");
     ESP_LOGI(TAG, "voice connect <IPv4> [port] saves the local server; voice mode local uses it");
     ESP_LOGI(TAG, "device id prints the Wi-Fi MAC; Ok Nino or voice start opens a conversation");
@@ -278,7 +238,43 @@ static int parse_action(const uint8_t *start, const uint8_t *end)
 
 static bool poll_stop(void)
 {
-    return s_accept_stop && s_stop;
+    if (!s_accept_stop || s_stop) {
+        return s_stop;
+    }
+
+    int ch;
+    while ((ch = read_key()) >= 0) {
+        if (ch == '\r' || ch == '\n') {
+            putchar('\n');
+            fflush(stdout);
+            s_typed[s_typed_len] = '\0';
+            s_typed_len = 0;
+            char *start = s_typed;
+            while (*start == ' ' || *start == '\t') {
+                start++;
+            }
+            if (same_text(start, "stop")) {
+                s_stop = true;
+                return true;
+            }
+            continue;
+        }
+        if (ch == '\b' || ch == 127) {
+            if (s_typed_len > 0) {
+                s_typed_len--;
+                printf("\b \b");
+                fflush(stdout);
+            }
+            continue;
+        }
+        if (ch < 32 || ch > 126 || s_typed_len >= sizeof(s_typed) - 1) {
+            continue;
+        }
+        s_typed[s_typed_len++] = (char)ch;
+        putchar(ch);
+        fflush(stdout);
+    }
+    return false;
 }
 
 static void wait_until(TickType_t deadline)
@@ -365,15 +361,7 @@ static esp_err_t sync_blend(const uint16_t *from, const uint16_t *to, float shap
         goals[i].id = (uint8_t)(i + 1);
         goals[i].position = (uint16_t)tick;
     }
-    esp_err_t err = sirena_dxl_sync_move(goals, NINO_JOINTS, NINO_MOVE_WAIT);
-    if (err == ESP_OK) {
-        for (int i = 0; i < NINO_JOINTS; i++) {
-            s_pose_now[i] = goals[i].position;
-        }
-        s_pose_known = true;
-        s_relaxed = false; /* a goal write turns torque on */
-    }
-    return err;
+    return sirena_dxl_sync_move(goals, NINO_JOINTS, NINO_MOVE_WAIT);
 }
 
 /* One broadcast pose every 10 ms. A late step is skipped, not sent in a burst. */
@@ -423,101 +411,69 @@ static void restore_neutral_speed(void)
     sirena_dxl_set_speed(goals, NINO_JOINTS, SIRENA_DXL_NEUTRAL_SPEED, NINO_MOVE_WAIT);
 }
 
-static uint32_t scaled_ms(uint32_t ms)
-{
-    uint8_t speed = s_speed;
-    return speed >= 100 ? ms : ms * 100u / speed;
-}
-
-/* Reads where every servo is into pose, for the first ease of an action. */
-static esp_err_t read_pose(uint16_t *pose)
-{
-    sirena_dxl_goal_t read[NINO_JOINTS];
-    ids_of(read);
-    esp_err_t err = sirena_dxl_read_positions(read, NINO_JOINTS, NINO_MOVE_WAIT);
-    if (err != ESP_OK) {
-        return err;
-    }
-    for (int i = 0; i < NINO_JOINTS; i++) {
-        pose[i] = read[i].position;
-        s_pose_now[i] = read[i].position;
-    }
-    s_pose_known = true;
-    return ESP_OK;
-}
-
-/* Plays frames from the pose the servos are in. Stop holds the pose reached. */
-static void play_frames(const char *name, const nino_frame_t *frames, int count, bool loop)
-{
-    uint16_t pose[NINO_JOINTS];
-    esp_err_t err = read_pose(pose);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "%s could not read the pose: %s", name, esp_err_to_name(err));
-        return;
-    }
-    sirena_dxl_goal_t ids[NINO_JOINTS];
-    ids_of(ids);
-    err = sirena_dxl_set_speed(ids, NINO_JOINTS, 0, NINO_MOVE_WAIT);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "%s could not set speed: %s", name, esp_err_to_name(err));
-        return;
-    }
-
-    s_accept_stop = true;
-    ESP_LOGI(TAG, "playing %s, %d frames%s", name, count, loop ? ", until stop" : "");
-    bool first = true;
-    do {
-        for (int i = 0; i < count && !s_stop; i++) {
-            const nino_frame_t *frame = &frames[i];
-            if (frame->count == 0) {
-                ESP_LOGW(TAG, "%s frame %d has no positions", name, i + 1);
-                s_stop = true;
-                break;
-            }
-            uint16_t target[NINO_JOINTS];
-            memcpy(target, pose, sizeof(target));
-            for (int g = 0; g < frame->count; g++) {
-                target[frame->goals[g].id - 1] = frame->goals[g].position;
-            }
-
-            uint32_t move_ms = scaled_ms(frame->delay_ms);
-            if (first) {
-                uint32_t startup_ms = startup_ease_ms(pose, target);
-                if (move_ms < startup_ms) {
-                    move_ms = startup_ms;
-                }
-                first = false;
-            }
-            ESP_LOGI(TAG, "%s frame %d/%d  ease %lu ms, hold %u ms", name, i + 1, count,
-                     (unsigned long)move_ms, frame->pause_ms);
-            err = ease_between(pose, target, move_ms);
-            if (err != ESP_OK) {
-                if (!s_stop) {
-                    ESP_LOGW(TAG, "%s frame %d failed: %s", name, i + 1, esp_err_to_name(err));
-                    s_stop = true;
-                }
-                break;
-            }
-            memcpy(pose, target, sizeof(pose));
-            if (frame->pause_ms > 0) {
-                wait_until(xTaskGetTickCount() + pdMS_TO_TICKS(scaled_ms(frame->pause_ms)));
-            }
-        }
-    } while (loop && !s_stop);
-    bool stopped = s_stop;
-    s_accept_stop = false;
-    restore_neutral_speed();
-    ESP_LOGI(TAG, "%s %s", name, stopped ? "stopped" : "done");
-}
-
 static void play_action(const nino_action_t *action)
 {
+    s_accept_stop = false;
     int frames = parse_action(action->start, action->end);
     if (frames <= 0) {
         ESP_LOGW(TAG, "%s has no frames", action->name);
         return;
     }
-    play_frames(action->name, s_frames, frames, false);
+
+    sirena_dxl_goal_t read_pose[NINO_JOINTS];
+    ids_of(read_pose);
+    esp_err_t err = sirena_dxl_read_positions(read_pose, NINO_JOINTS, NINO_MOVE_WAIT);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "%s could not read the pose: %s", action->name, esp_err_to_name(err));
+        return;
+    }
+    err = sirena_dxl_set_speed(read_pose, NINO_JOINTS, 0, NINO_MOVE_WAIT);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "%s could not set speed: %s", action->name, esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t pose[NINO_JOINTS];
+    for (int i = 0; i < NINO_JOINTS; i++) {
+        pose[i] = read_pose[i].position;
+    }
+
+    ESP_LOGI(TAG, "playing %s, %d frames", action->name, frames);
+    for (int i = 0; i < frames; i++) {
+        nino_frame_t *frame = &s_frames[i];
+        if (frame->count == 0) {
+            ESP_LOGW(TAG, "%s frame %d has no positions", action->name, i + 1);
+            restore_neutral_speed();
+            return;
+        }
+        uint16_t target[NINO_JOINTS];
+        memcpy(target, pose, sizeof(target));
+        for (int g = 0; g < frame->count; g++) {
+            target[frame->goals[g].id - 1] = frame->goals[g].position;
+        }
+
+        uint32_t move_ms = frame->delay_ms;
+        if (i == 0) {
+            uint32_t startup_ms = startup_ease_ms(pose, target);
+            if (move_ms < startup_ms) {
+                move_ms = startup_ms;
+            }
+        }
+        ESP_LOGI(TAG, "%s frame %d/%d  ease %lu ms, hold %u ms", action->name, i + 1, frames,
+                 (unsigned long)move_ms, frame->pause_ms);
+        err = ease_between(pose, target, move_ms);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "%s frame %d failed: %s", action->name, i + 1, esp_err_to_name(err));
+            restore_neutral_speed();
+            return;
+        }
+        memcpy(pose, target, sizeof(pose));
+        if (frame->pause_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(frame->pause_ms));
+        }
+    }
+    restore_neutral_speed();
+    ESP_LOGI(TAG, "%s done", action->name);
 }
 
 static const uint8_t s_walk_wrap[] = {
@@ -646,12 +602,7 @@ static esp_err_t send_walk_line(const uint16_t *ticks)
         goals[i].id = (uint8_t)(i + 1);
         goals[i].position = ticks[i];
     }
-    esp_err_t err = sirena_dxl_sync_move(goals, NINO_JOINTS, NINO_MOVE_WAIT);
-    if (err == ESP_OK) {
-        memcpy(s_pose_now, ticks, sizeof(s_pose_now));
-        s_pose_known = true;
-    }
-    return err;
+    return sirena_dxl_sync_move(goals, NINO_JOINTS, NINO_MOVE_WAIT);
 }
 
 static void ease_home(const uint16_t *from, const uint16_t *neutral)
@@ -710,6 +661,8 @@ static void play_walk_front(void)
         pose[i] = read_pose[i].position;
     }
 
+    s_stop = false;
+    s_typed_len = 0;
     s_accept_stop = true;
 
     uint32_t ease_ms = startup_ease_ms(pose, neutral);
@@ -1057,451 +1010,10 @@ static bool handle_voice_line(const char *line)
     return true;
 }
 
-/* ---- Live stream ----------------------------------------------------- */
-
-#define NINO_STREAM_IDLE_MS 1000
-
-static bool s_stream_fast; /* servos at full speed for the stream */
-
-/* One 10 ms step toward the latest streamed goal. Returns true while a
- * segment is running. */
-static bool stream_step(void)
-{
-    static uint16_t from[NINO_JOINTS];
-    static uint16_t to[NINO_JOINTS];
-    static TickType_t started;
-    static uint32_t duration_ms;
-    static bool running;
-    static TickType_t last_goal;
-
-    bool fresh = false;
-    uint16_t ms = 0;
-    portENTER_CRITICAL(&s_stream_lock);
-    if (s_stream_new) {
-        memcpy(to, s_stream_goal, sizeof(to));
-        ms = s_stream_ms;
-        s_stream_new = false;
-        fresh = true;
-    }
-    portEXIT_CRITICAL(&s_stream_lock);
-
-    if (fresh) {
-        bool stale = !s_pose_known || s_relaxed;
-        if (stale) {
-            uint16_t pose[NINO_JOINTS];
-            if (read_pose(pose) != ESP_OK) {
-                ESP_LOGW(TAG, "stream: the pose could not be read");
-                return false;
-            }
-        }
-        if (!s_stream_fast) {
-            sirena_dxl_goal_t ids[NINO_JOINTS];
-            ids_of(ids);
-            if (sirena_dxl_set_speed(ids, NINO_JOINTS, 0, NINO_MOVE_WAIT) != ESP_OK) {
-                return false;
-            }
-            s_stream_fast = true;
-        }
-        memcpy(from, s_pose_now, sizeof(from));
-        duration_ms = ms;
-        /* From a relaxed or unknown pose, a joint may be far from its goal:
-         * take it there no faster than an action's first frame would. */
-        if (stale) {
-            uint32_t safe = startup_ease_ms(from, to);
-            if (duration_ms < safe) {
-                duration_ms = safe;
-            }
-        }
-        started = xTaskGetTickCount();
-        last_goal = started;
-        running = true;
-    }
-
-    if (!running) {
-        if (s_stream_fast && xTaskGetTickCount() - last_goal > pdMS_TO_TICKS(NINO_STREAM_IDLE_MS)) {
-            restore_neutral_speed();
-            s_stream_fast = false;
-        }
-        return false;
-    }
-
-    uint32_t elapsed = (xTaskGetTickCount() - started) * portTICK_PERIOD_MS;
-    float s = duration_ms == 0 ? 1.0f : (float)elapsed / (float)duration_ms;
-    if (s >= 1.0f) {
-        s = 1.0f;
-        running = false;
-    }
-    if (sync_blend(from, to, s) != ESP_OK) {
-        running = false;
-    }
-    return running;
-}
-
-/* ---- Motion task ----------------------------------------------------- */
-
-static void run_request(const motion_request_t *request)
-{
-    switch (request->kind) {
-    case MOTION_PLAY:
-        play_action(&s_actions[request->index]);
-        break;
-    case MOTION_WALK:
-        play_walk_front();
-        break;
-    case MOTION_CLIP:
-        play_frames("clip", s_clip, (int)s_clip_count, s_clip_loop);
-        break;
-    case MOTION_NEUTRAL:
-        for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
-            if (same_text(s_actions[i].name, "neutral")) {
-                play_action(&s_actions[i]);
-                break;
-            }
-        }
-        break;
-    }
-}
-
-static void motion_task(void *arg)
-{
-    (void)arg;
-    while (true) {
-        motion_request_t request;
-        if (xQueueReceive(s_requests, &request, pdMS_TO_TICKS(NINO_GOAL_MS)) == pdTRUE) {
-            s_busy = true;
-            s_stream_fast = false; /* each action sets its own speed */
-            run_request(&request);
-            if (s_neutral_after) {
-                s_stop = false;
-                s_neutral_after = false;
-                motion_request_t home = {.kind = MOTION_NEUTRAL};
-                run_request(&home);
-            }
-            s_busy = false;
-            continue;
-        }
-        stream_step();
-    }
-}
-
-static esp_err_t queue_request(motion_kind_t kind, size_t index)
-{
-    if (s_requests == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_busy) {
-        /* One action at a time; stop the running one first. */
-        return ESP_ERR_INVALID_STATE;
-    }
-    portENTER_CRITICAL(&s_stream_lock);
-    s_stream_new = false;
-    portEXIT_CRITICAL(&s_stream_lock);
-    /* Busy from now, not from when the task wakes: a stop in between counts. */
-    s_stop = false;
-    s_neutral_after = false;
-    s_busy = true;
-    motion_request_t request = {.kind = kind, .index = index};
-    if (xQueueSend(s_requests, &request, 0) != pdTRUE) {
-        s_busy = false;
-        return ESP_ERR_INVALID_STATE;
-    }
-    return ESP_OK;
-}
-
-/* ---- Public API (nino_actions.h) ------------------------------------- */
-
-#define NINO_ACTION_COUNT (sizeof(s_actions) / sizeof(s_actions[0]))
-#define NINO_WALK_NAME "walk front"
-
-size_t nino_action_count(void)
-{
-    return NINO_ACTION_COUNT + 1;
-}
-
-const char *nino_action_name(size_t index)
-{
-    if (index < NINO_ACTION_COUNT) {
-        return s_actions[index].name;
-    }
-    return index == NINO_ACTION_COUNT ? NINO_WALK_NAME : NULL;
-}
-
-bool nino_action_loops(const char *name)
-{
-    return name != NULL && (same_text(name, NINO_WALK_NAME) ||
-                            (same_text(name, "clip") && s_clip_loop));
-}
-
-esp_err_t nino_action_play(const char *name)
-{
-    if (name == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (same_text(name, NINO_WALK_NAME)) {
-        return queue_request(MOTION_WALK, 0);
-    }
-    if (same_text(name, "clip")) {
-        return s_clip_count == 0 ? ESP_ERR_NOT_FOUND : queue_request(MOTION_CLIP, 0);
-    }
-    for (size_t i = 0; i < NINO_ACTION_COUNT; i++) {
-        if (same_text(name, s_actions[i].name)) {
-            return queue_request(MOTION_PLAY, i);
-        }
-    }
-    return ESP_ERR_NOT_FOUND;
-}
-
-esp_err_t nino_action_stop(void)
-{
-    portENTER_CRITICAL(&s_stream_lock);
-    s_stream_new = false;
-    portEXIT_CRITICAL(&s_stream_lock);
-    if (s_busy) {
-        s_stop = true;
-    }
-    return ESP_OK;
-}
-
-esp_err_t nino_action_stop_neutral(void)
-{
-    if (s_busy) {
-        s_neutral_after = true;
-        s_stop = true;
-        return ESP_OK;
-    }
-    return queue_request(MOTION_NEUTRAL, 0);
-}
-
-static bool wait_idle(uint32_t ms)
-{
-    TickType_t start = xTaskGetTickCount();
-    while (s_busy) {
-        if (xTaskGetTickCount() - start > pdMS_TO_TICKS(ms)) {
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    return true;
-}
-
-/* Arms and head go limp. The legs keep torque: Nino stands on them. */
-esp_err_t nino_action_relax(void)
-{
-    nino_action_stop();
-    /* Stopping a walk eases back to neutral first, about 2 s. */
-    if (!wait_idle(5000)) {
-        return ESP_ERR_TIMEOUT;
-    }
-    sirena_dxl_goal_t arms[NINO_JOINTS - 12];
-    for (int i = 0; i < NINO_JOINTS - 12; i++) {
-        arms[i].id = (uint8_t)(13 + i);
-        arms[i].position = 0;
-    }
-    esp_err_t err = sirena_dxl_torque(arms, NINO_JOINTS - 12, false, NINO_MOVE_WAIT);
-    if (err == ESP_OK) {
-        s_relaxed = true;
-        s_pose_known = false;
-    }
-    return err;
-}
-
-int nino_action_state(void)
-{
-    if (s_busy) {
-        return 2;
-    }
-    return s_relaxed ? 0 : 1;
-}
-
-int nino_action_speed(void)
-{
-    return s_speed;
-}
-
-esp_err_t nino_action_set_speed(uint8_t percent)
-{
-    if (percent < 10 || percent > 100) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    s_speed = percent;
-    return ESP_OK;
-}
-
-size_t nino_action_joints(uint8_t *ids, int *ticks, size_t max)
-{
-    size_t count = max < NINO_JOINTS ? max : NINO_JOINTS;
-    /* While something moves, report the pose last sent: a read would hold
-     * the bus between the 10 ms goals. */
-    bool moving = s_busy || s_stream_fast;
-    sirena_dxl_goal_t read[NINO_JOINTS];
-    ids_of(read);
-    bool have_read = !moving && sirena_dxl_read_some(read, NINO_JOINTS, 500) == ESP_OK;
-    for (size_t i = 0; i < count; i++) {
-        ids[i] = (uint8_t)(i + 1);
-        if (have_read) {
-            ticks[i] = read[i].position == SIRENA_DXL_NO_ANSWER ? -1 : read[i].position;
-        } else {
-            ticks[i] = s_pose_known ? s_pose_now[i] : -1;
-        }
-    }
-    return count;
-}
-
-static bool joint_ok(uint8_t id)
-{
-    return id >= 1 && id <= NINO_JOINTS;
-}
-
-esp_err_t nino_action_servo_torque(uint8_t id, bool on)
-{
-    if (!joint_ok(id)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (s_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    sirena_dxl_goal_t goal = {.id = id};
-    esp_err_t err = sirena_dxl_torque(&goal, 1, on, NINO_MOVE_WAIT);
-    if (err == ESP_OK && !on) {
-        s_pose_known = false;
-    }
-    return err;
-}
-
-int nino_action_servo_torque_on(uint8_t id)
-{
-    if (!joint_ok(id) || s_busy) {
-        return -1;
-    }
-    sirena_dxl_goal_t goal = {.id = id};
-    if (sirena_dxl_read_torque(&goal, 1, 300) != ESP_OK || goal.position == SIRENA_DXL_NO_ANSWER) {
-        return -1;
-    }
-    return goal.position ? 1 : 0;
-}
-
-esp_err_t nino_action_servo_move(uint8_t id, uint16_t ticks, uint16_t speed)
-{
-    if (!joint_ok(id) || ticks > joint_limit(id)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (s_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    sirena_dxl_goal_t goal = {.id = id, .position = ticks};
-    esp_err_t err = sirena_dxl_move_at(&goal, 1, speed, NINO_MOVE_WAIT);
-    if (err == ESP_OK) {
-        s_pose_known = false;
-    }
-    return err;
-}
-
-esp_err_t nino_action_stream(const int *ticks, size_t count, uint16_t time_ms)
-{
-    if (ticks == NULL || count != NINO_JOINTS) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    for (size_t i = 0; i < count; i++) {
-        if (ticks[i] < 0 || ticks[i] > joint_limit((uint8_t)(i + 1))) {
-            return ESP_ERR_INVALID_ARG;
-        }
-    }
-    if (s_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    portENTER_CRITICAL(&s_stream_lock);
-    for (size_t i = 0; i < count; i++) {
-        s_stream_goal[i] = (uint16_t)ticks[i];
-    }
-    s_stream_ms = time_ms;
-    s_stream_new = true;
-    portEXIT_CRITICAL(&s_stream_lock);
-    return ESP_OK;
-}
-
-esp_err_t nino_action_clip_clear(bool loop)
-{
-    if (s_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_clip == NULL) {
-        s_clip = heap_caps_calloc(NINO_CLIP_MAX, sizeof(nino_frame_t), MALLOC_CAP_SPIRAM);
-        if (s_clip == NULL) {
-            return ESP_ERR_NO_MEM;
-        }
-    }
-    s_clip_count = 0;
-    s_clip_loop = loop;
-    return ESP_OK;
-}
-
-/* One clip row: move_ms,hold_ms, then a goal for each servo 1..20. */
-esp_err_t nino_action_clip_add(const char *row)
-{
-    if (s_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_clip == NULL || row == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_clip_count >= NINO_CLIP_MAX) {
-        return ESP_ERR_NO_MEM;
-    }
-    long values[2 + NINO_JOINTS];
-    const char *cursor = row;
-    for (int i = 0; i < 2 + NINO_JOINTS; i++) {
-        char *end = NULL;
-        values[i] = strtol(cursor, &end, 10);
-        if (end == cursor) {
-            return ESP_ERR_INVALID_ARG;
-        }
-        cursor = end;
-        while (*cursor == ' ') {
-            cursor++;
-        }
-        if (i < 1 + NINO_JOINTS) {
-            if (*cursor != ',') {
-                return ESP_ERR_INVALID_ARG;
-            }
-            cursor++;
-        }
-    }
-    while (*cursor == ' ' || *cursor == '\r') {
-        cursor++;
-    }
-    if (*cursor != '\0' || values[0] < 0 || values[0] > 60000 || values[1] < 0 || values[1] > 60000) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    nino_frame_t frame = {
-        .delay_ms = (uint16_t)values[0],
-        .pause_ms = (uint16_t)values[1],
-        .count = NINO_JOINTS,
-    };
-    for (int i = 0; i < NINO_JOINTS; i++) {
-        uint8_t id = (uint8_t)(i + 1);
-        if (values[2 + i] < 0 || values[2 + i] > joint_limit(id)) {
-            return ESP_ERR_INVALID_ARG;
-        }
-        frame.goals[i].id = id;
-        frame.goals[i].position = (uint16_t)values[2 + i];
-    }
-    s_clip[s_clip_count++] = frame;
-    return ESP_OK;
-}
-
-size_t nino_action_clip_rows(void)
-{
-    return s_clip_count;
-}
-
-/* ---- Serial console -------------------------------------------------- */
-
-#define NINO_LINE_MAX 512
-
 static void cli_task(void *arg)
 {
     (void)arg;
-    static char line[NINO_LINE_MAX];
+    char line[160];
     size_t length = 0;
 
     if (!usb_serial_jtag_is_driver_installed()) {
@@ -1522,21 +1034,15 @@ static void cli_task(void *arg)
             continue;
         }
         if (ch == '\r' || ch == '\n') {
+            putchar('\n');
+            fflush(stdout);
             if (length == 0) {
+                show_prompt();
                 continue;
             }
             line[length] = '\0';
             length = 0;
             trim_line(line);
-            if (line[0] == '{') {
-                /* A Sirena Link command. It can hold a Wi-Fi password, so it
-                 * was not echoed, and the reply is one SIRENA line. */
-                sirena_link_usb_line(line);
-                memset(line, 0, sizeof line);
-                continue;
-            }
-            putchar('\n');
-            fflush(stdout);
             if (line[0] == '\0') {
                 show_prompt();
                 continue;
@@ -1553,12 +1059,12 @@ static void cli_task(void *arg)
                 continue;
             }
             if (same_text(line, "stop")) {
-                if (s_busy) {
-                    nino_action_stop();
-                    ESP_LOGI(TAG, "stopping");
-                } else {
-                    ESP_LOGI(TAG, "nothing is playing");
-                }
+                ESP_LOGI(TAG, "walk front is not running");
+                show_prompt();
+                continue;
+            }
+            if (same_text(line, "walk front")) {
+                play_walk_front();
                 show_prompt();
                 continue;
             }
@@ -1567,23 +1073,28 @@ static void cli_task(void *arg)
                 continue;
             }
 
-            esp_err_t err = nino_action_play(line);
-            if (err == ESP_ERR_NOT_FOUND) {
+            const nino_action_t *match = NULL;
+            for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
+                if (same_text(line, s_actions[i].name)) {
+                    match = &s_actions[i];
+                    break;
+                }
+            }
+            if (match == NULL) {
                 ESP_LOGW(TAG, "unknown action '%s'", line);
                 list_actions();
-            } else if (err == ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "an action is playing; type stop first");
+                show_prompt();
+                continue;
             }
+            play_action(match);
             show_prompt();
             continue;
         }
         if (ch == '\b' || ch == 127) {
             if (length > 0) {
                 length--;
-                if (line[0] != '{') {
-                    printf("\b \b");
-                    fflush(stdout);
-                }
+                printf("\b \b");
+                fflush(stdout);
             }
             continue;
         }
@@ -1592,23 +1103,14 @@ static void cli_task(void *arg)
         }
         if (length < sizeof(line) - 1) {
             line[length++] = (char)ch;
-            if (line[0] != '{') {
-                putchar(ch);
-                fflush(stdout);
-            }
+            putchar(ch);
+            fflush(stdout);
         }
     }
 }
 
 void nino_cli_start(void)
 {
-    if (s_requests == NULL) {
-        s_requests = xQueueCreate(1, sizeof(motion_request_t));
-        if (s_requests == NULL ||
-            xTaskCreatePinnedToCore(motion_task, "nino_motion", 8192, NULL, 6, NULL, 0) != pdPASS) {
-            ESP_LOGE(TAG, "motion task was not created");
-        }
-    }
     if (xTaskCreatePinnedToCore(cli_task, "nino_cli", 8192, NULL, 3, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "action console was not created");
     }

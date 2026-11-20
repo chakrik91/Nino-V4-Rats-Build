@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -43,19 +42,3 @@ esp_err_t sirena_dxl_sync_move(const sirena_dxl_goal_t *goals, size_t count, uin
 
 /* Read present position into each goal. The id fields select the servos. */
 esp_err_t sirena_dxl_read_positions(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms);
-
-/* Calls from different tasks are run one at a time. */
-
-/* Position of a servo that did not answer a read. */
-#define SIRENA_DXL_NO_ANSWER 0xFFFF
-
-/* Like sirena_dxl_read_positions, but a servo that does not answer gets
- * SIRENA_DXL_NO_ANSWER and the rest are still read. ESP_FAIL if none answered. */
-esp_err_t sirena_dxl_read_some(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms);
-
-/* Torque on or off for each id. Positions are ignored. Torque on holds the
- * joint where it is (the goal register follows the joint while torque is off). */
-esp_err_t sirena_dxl_torque(const sirena_dxl_goal_t *goals, size_t count, bool on, uint32_t timeout_ms);
-
-/* Torque Enable of each id into position: 1, 0 or SIRENA_DXL_NO_ANSWER. */
-esp_err_t sirena_dxl_read_torque(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms);

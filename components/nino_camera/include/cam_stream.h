@@ -1,10 +1,6 @@
 #pragma once
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
 
 #include "esp_err.h"
-#include "esp_http_server.h"
 
 /** Start the IMX219 capture task. JPEG frames land in a 3-slot ring. */
 esp_err_t cam_stream_start(void);
@@ -14,9 +10,6 @@ esp_err_t cam_stream_start(void);
  * The server listens on the STA address DHCP assigned. Call once that server exists.
  */
 esp_err_t cam_http_attach(void *server);
-
-/** Register only the bounded, single-frame route. allowed, when set, checks each request. */
-esp_err_t cam_http_attach_snapshot(void *server, bool (*allowed)(httpd_req_t *req));
 
 /**
  * Copy the newest JPEG if its sequence is not *out_seq.

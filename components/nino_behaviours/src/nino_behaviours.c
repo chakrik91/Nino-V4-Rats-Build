@@ -11,7 +11,6 @@
 
 #include "cam_stream.h"
 #include "nino_actions.h"
-#include "nino_link.h"
 #include "nino_net.h"
 #include "nino_speaker.h"
 #include "nino_wake.h"
@@ -240,12 +239,6 @@ static void body_task(void *arg)
 
 esp_err_t sirena_robot_start(void)
 {
-    /* Control first: the app can connect while the body boots. Motion
-     * commands answer ESP_ERR_INVALID_STATE until the servos are up. */
-    esp_err_t err = nino_link_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Sirena Link did not start: %s", esp_err_to_name(err));
-    }
     BaseType_t ok = xTaskCreatePinnedToCore(body_task, "nino_body", NINO_TASK_STACK,
                                              NULL, 5, NULL, 0);
     if (ok != pdPASS) {
