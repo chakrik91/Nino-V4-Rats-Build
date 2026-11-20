@@ -32,18 +32,16 @@ static void wake_task(void *arg)
     }
 
     bool held = true;
-    bool held_session = false;
+    bool arm_logged = false;
     int64_t ignore_until_us = 0;
     int64_t quiet_since_us = 0;
+    int64_t idle_log_us = 0;
     ESP_LOGI(TAG, "listening for Ok Nino");
 
     while (true) {
         const bool session = nino_server_voice_active();
         const bool playing = nino_net_audio_active() || nino_speaker_busy();
         if (session || playing || !nino_mww_is_running()) {
-            if (session) {
-                held_session = true;
-            }
             held = true;
             quiet_since_us = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -53,15 +51,28 @@ static void wake_task(void *arg)
             held = false;
             nino_mww_set_paused(false);
             nino_mww_rearm();
-            ignore_until_us = esp_timer_get_time() + (held_session ? 8000000LL : 1000000LL);
-            held_session = false;
+            /* The farewell has already finished. One second drops the room
+             * tail. The previous 8 s started only after the socket was closed. */
+            ignore_until_us = esp_timer_get_time() + 1000000LL;
             quiet_since_us = 0;
+            arm_logged = false;
         }
 
         const int64_t now_us = esp_timer_get_time();
         if (now_us < ignore_until_us) {
+            size_t dropped = 0;
+            (void)nino_speaker_read_pcm(buf, chunk * sizeof(int16_t), &dropped);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
+        }
+        if (!arm_logged) {
+            arm_logged = true;
+            nino_voice_rearm_tick();
+            ESP_LOGI(TAG, "Ok Nino ready");
+        }
+        if (idle_log_us == 0 || now_us - idle_log_us >= 1000000LL) {
+            nino_voice_idle_tick();
+            idle_log_us = now_us;
         }
 
         size_t got = 0;
@@ -87,9 +98,8 @@ static void wake_task(void *arg)
         if (nino_mww_feed_pcm(buf, samples) == ESP_OK && nino_mww_take_detected()) {
             ESP_LOGI(TAG, "Ok Nino, opening the server conversation");
             nino_mww_set_paused(true);
-            nino_server_link_open_voice();
+            nino_voice_on_wake();
             held = true;
-            held_session = true;
         }
         /* One tick for the idle task. A tight model loop trips the watchdog. */
         vTaskDelay(1);

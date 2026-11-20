@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,6 +13,12 @@ typedef struct {
     uint8_t id;
     uint16_t position;
 } sirena_dxl_goal_t;
+
+/*
+ * Call before sirena_dxl_start(). The header FS PHY (GPIO 24/25) is already
+ * up, so the host keeps both ports: the mic on the header and the U2D2 on J18.
+ */
+void sirena_dxl_use_header_usb(bool header_phy);
 
 /* Install the USB host and start the bus tasks. Safe to call once. */
 esp_err_t sirena_dxl_start(void);

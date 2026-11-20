@@ -54,10 +54,23 @@ extern const uint8_t nino_kiss_start[] asm("_binary_flying_kiss_txt_start");
 extern const uint8_t nino_kiss_end[] asm("_binary_flying_kiss_txt_end");
 extern const uint8_t nino_squat_start[] asm("_binary_squat_txt_start");
 extern const uint8_t nino_squat_end[] asm("_binary_squat_txt_end");
+extern const uint8_t nino_conduct_start[] asm("_binary_conduct_txt_start");
+extern const uint8_t nino_conduct_end[] asm("_binary_conduct_txt_end");
+extern const uint8_t nino_hips_start[] asm("_binary_hands_on_hips_txt_start");
+extern const uint8_t nino_hips_end[] asm("_binary_hands_on_hips_txt_end");
+extern const uint8_t nino_look_start[] asm("_binary_look_around_txt_start");
+extern const uint8_t nino_look_end[] asm("_binary_look_around_txt_end");
+extern const uint8_t nino_ripple_start[] asm("_binary_arm_ripple_txt_start");
+extern const uint8_t nino_ripple_end[] asm("_binary_arm_ripple_txt_end");
+extern const uint8_t nino_snake_start[] asm("_binary_arm_snake_txt_start");
+extern const uint8_t nino_snake_end[] asm("_binary_arm_snake_txt_end");
+extern const uint8_t nino_think_start[] asm("_binary_think_txt_start");
+extern const uint8_t nino_think_end[] asm("_binary_think_txt_end");
 
 static const char *TAG = "nino";
 
-#define NINO_FRAME_MAX   12
+/* arm snake is 51 frames. 64 leaves room for the next gesture file. */
+#define NINO_FRAME_MAX   64
 #define NINO_JOINTS      20
 #define NINO_MOVE_WAIT   3000
 #define NINO_CLAP_SPEED  100
@@ -91,19 +104,25 @@ typedef struct {
 } nino_frame_t;
 
 static const nino_action_t s_actions[] = {
+    {"arm ripple", nino_ripple_start, nino_ripple_end, 0},
+    {"arm snake", nino_snake_start, nino_snake_end, 0},
     {"both arms wave", nino_wave_start, nino_wave_end, 0},
     {"bow", nino_bow_start, nino_bow_end, 0},
     {"clap", nino_clap_start, nino_clap_end, NINO_CLAP_SPEED},
     {"clap_sim", nino_clap_sim_start, nino_clap_sim_end, NINO_CLAP_SPEED},
+    {"conduct", nino_conduct_start, nino_conduct_end, 0},
     {"flex", nino_flex_start, nino_flex_end, 0},
     {"flying kiss", nino_kiss_start, nino_kiss_end, 0},
     {"forward getup", nino_getup_start, nino_getup_end, 0},
     {"genact 3", nino_genact_start, nino_genact_end, 0},
+    {"hands on hips", nino_hips_start, nino_hips_end, 0},
     {"intentional fall", nino_fall_start, nino_fall_end, 0},
+    {"look around", nino_look_start, nino_look_end, 0},
     {"neutral", nino_neutral_start, nino_neutral_end, 0},
     {"sit sleep", nino_sleep_start, nino_sleep_end, 0},
     {"squat", nino_squat_start, nino_squat_end, 0},
     {"stand to sit", nino_sit_start, nino_sit_end, 0},
+    {"think", nino_think_start, nino_think_end, 0},
 };
 
 static nino_frame_t s_frames[NINO_FRAME_MAX];
@@ -159,10 +178,11 @@ static bool same_text(const char *typed, const char *name)
 
 static void list_actions(void)
 {
-    ESP_LOGI(TAG, "actions: both arms wave, bow, clap, clap_sim, flex, flying kiss, forward getup, genact 3, intentional fall, neutral, sit sleep, squat, stand to sit, walk front");
+    ESP_LOGI(TAG, "actions: arm ripple, arm snake, both arms wave, bow, clap, clap_sim, conduct, flex, flying kiss, forward getup, genact 3, hands on hips, intentional fall, look around, neutral, sit sleep, squat, stand to sit, think, walk front");
     ESP_LOGI(TAG, "stop ends walk front and returns to neutral");
     ESP_LOGI(TAG, "speaker volume <0-100> sets the speaker level");
     ESP_LOGI(TAG, "voice connect <IPv4> [port] saves the local server; voice mode local uses it");
+    ESP_LOGI(TAG, "wifi connect \"ssid\" [\"password\"] | wifi mode <ap|sta|both> | wifi disconnect | wifi status | wifi setup");
     ESP_LOGI(TAG, "device id prints the Wi-Fi MAC; Ok Nino or voice start opens a conversation");
 }
 
@@ -823,6 +843,39 @@ static const char *skip_space(const char *text)
     return text;
 }
 
+/* A token is a bare word, or a "quoted string" that may contain spaces. */
+static bool take_token(const char **cursor, char *out, size_t out_len)
+{
+    const char *text = skip_space(*cursor);
+    if (*text == '\0' || out_len == 0) {
+        return false;
+    }
+    size_t n = 0;
+    if (*text == '"') {
+        text++;
+        while (*text != '\0' && *text != '"') {
+            if (n + 1 >= out_len) {
+                return false;
+            }
+            out[n++] = *text++;
+        }
+        if (*text != '"') {
+            return false;
+        }
+        text++;
+    } else {
+        while (*text != '\0' && *text != ' ' && *text != '\t') {
+            if (n + 1 >= out_len) {
+                return false;
+            }
+            out[n++] = *text++;
+        }
+    }
+    out[n] = '\0';
+    *cursor = text;
+    return n > 0 || out_len > 1;
+}
+
 static bool take_word(const char **cursor, char *out, size_t out_len)
 {
     const char *text = skip_space(*cursor);
@@ -865,6 +918,120 @@ static void print_voice_status(void)
     printf("server mode: %s\n", local ? "local" : "remote");
     printf("voice url: \"%s\"\n", url[0] != '\0' ? url : "(not set)");
     printf("control: %s\n", up ? "up" : "down");
+}
+
+static void print_wifi_status(void)
+{
+    char mode[8];
+    char ap_ip[16];
+    char sta_ip[16];
+    char ssid[33];
+    bool connected = false;
+    nino_wifi_link_status(mode, sizeof mode, ap_ip, sizeof ap_ip, sta_ip, sizeof sta_ip,
+                          ssid, sizeof ssid, &connected);
+    printf("Mode: %s\n", mode);
+    if (strcmp(ap_ip, "0.0.0.0") != 0) {
+        printf("AP IP: %s\n", ap_ip);
+    }
+    if (!same_text(mode, "AP")) {
+        printf("STA: %s\n", connected ? "connected" : "disconnected");
+        if (strcmp(sta_ip, "0.0.0.0") != 0) {
+            printf("STA IP: %s\n", sta_ip);
+        }
+        if (ssid[0] != '\0') {
+            printf("STA SSID: %s\n", ssid);
+        }
+    }
+}
+
+static bool handle_wifi_line(const char *line)
+{
+    if (!starts_text(line, "wifi")) {
+        return false;
+    }
+    const char *rest = line + 4;
+    if (*rest != '\0' && *rest != ' ' && *rest != '\t') {
+        return false;
+    }
+    rest = skip_space(rest);
+    char word[16];
+    if (!take_word(&rest, word, sizeof word)) {
+        printf("Usage: wifi mode <ap|sta|both> | wifi connect \"ssid\" [\"password\"] | wifi "
+               "disconnect | wifi status | wifi setup\n");
+        return true;
+    }
+    if (same_text(word, "status")) {
+        if (skip_space(rest)[0] != '\0') {
+            printf("Usage: wifi status\n");
+            return true;
+        }
+        print_wifi_status();
+        return true;
+    }
+    if (same_text(word, "mode")) {
+        char which[8];
+        if (!take_word(&rest, which, sizeof which) || skip_space(rest)[0] != '\0') {
+            printf("Usage: wifi mode <ap|sta|both>\n");
+            return true;
+        }
+        if (!same_text(which, "ap") && !same_text(which, "sta") && !same_text(which, "both")) {
+            printf("Invalid mode. Use: ap, sta, or both\n");
+            return true;
+        }
+        printf("%s\n", nino_wifi_set_mode(which) == ESP_OK ? "OK" : "Failed");
+        return true;
+    }
+    if (same_text(word, "connect")) {
+        char ssid[33];
+        char pass[65];
+        if (!take_token(&rest, ssid, sizeof ssid)) {
+            printf("Usage: wifi connect \"ssid\" [\"password\"]\n");
+            return true;
+        }
+        pass[0] = '\0';
+        if (skip_space(rest)[0] != '\0' && !take_token(&rest, pass, sizeof pass)) {
+            printf("Invalid password\n");
+            return true;
+        }
+        if (skip_space(rest)[0] != '\0') {
+            printf("Usage: wifi connect \"ssid\" [\"password\"]\n");
+            return true;
+        }
+        if (nino_wifi_connect(ssid, pass) != ESP_OK) {
+            printf("Invalid SSID\n");
+            return true;
+        }
+        printf("Connecting...\n");
+        printf("Connecting to %s...\n", ssid);
+        return true;
+    }
+    if (same_text(word, "disconnect")) {
+        if (skip_space(rest)[0] != '\0') {
+            printf("Usage: wifi disconnect\n");
+            return true;
+        }
+        if (nino_wifi_disconnect() != ESP_OK) {
+            printf("Failed\n");
+            return true;
+        }
+        printf("Disconnected\n");
+        return true;
+    }
+    if (same_text(word, "setup")) {
+        if (skip_space(rest)[0] != '\0') {
+            printf("Usage: wifi setup\n");
+            return true;
+        }
+        printf("Erasing Wi-Fi credentials and rebooting into setup (AP + BLE)...\n");
+        fflush(stdout);
+        if (nino_wifi_setup() != ESP_OK) {
+            printf("Setup mode failed\n");
+        }
+        return true;
+    }
+    printf("Usage: wifi mode <ap|sta|both> | wifi connect \"ssid\" [\"password\"] | wifi "
+           "disconnect | wifi status | wifi setup\n");
+    return true;
 }
 
 static bool handle_device_line(const char *line)
@@ -1068,7 +1235,7 @@ static void cli_task(void *arg)
                 show_prompt();
                 continue;
             }
-            if (handle_voice_line(line) || handle_device_line(line)) {
+            if (handle_voice_line(line) || handle_wifi_line(line) || handle_device_line(line)) {
                 show_prompt();
                 continue;
             }

@@ -3,11 +3,12 @@ set(NINO_CLIPS "${CMAKE_CURRENT_LIST_DIR}/../../V3 audio files")
 set(NINO_POSES "${CMAKE_CURRENT_LIST_DIR}/../../txt")
 set(NINO_GESTURES "${CMAKE_CURRENT_LIST_DIR}/../../poses")
 
-idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/nino_actions.c" "src/nino_wake.cpp" "src/minimp3_impl.c"
+idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/nino_actions.c" "src/nino_wake.cpp" "src/minimp3_impl.c" "src/usb_mic.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "src"
                        REQUIRES sirena_sensors sirena_dxl nino_net nino_camera nino_microwakeword
-                                esp_codec_dev esp_driver_i2s esp_driver_usb_serial_jtag
+                                esp_codec_dev esp_driver_i2s esp_driver_gpio esp_driver_usb_serial_jtag
+                                esp_hw_support usb usb_host_uac
                        EMBED_FILES
                            "${NINO_CLIPS}/booting_upv3.mp3"
                            "${NINO_CLIPS}/hello_therev3.mp3"
@@ -23,7 +24,13 @@ idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/ni
                            "${NINO_POSES}/v3 sit sleep.txt"
                            "${NINO_POSES}/v3 stand to sit.txt"
                            "${NINO_POSES}/front.txt"
+                           "${NINO_POSES}/conduct.txt"
+                           "${NINO_POSES}/hands_on_hips.txt"
+                           "${NINO_POSES}/arm_ripple.txt"
+                           "${NINO_POSES}/arm_snake.txt"
+                           "${NINO_POSES}/think.txt"
                            "${NINO_GESTURES}/both_arms_wave.txt"
+                           "${NINO_GESTURES}/look_around.txt"
                            "${NINO_GESTURES}/flex.txt"
                            "${NINO_GESTURES}/flying_kiss.txt"
                            "${NINO_GESTURES}/squat.txt"

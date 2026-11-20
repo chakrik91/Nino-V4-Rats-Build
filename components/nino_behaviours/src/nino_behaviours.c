@@ -16,6 +16,8 @@
 #include "nino_wake.h"
 #include "sirena_dxl.h"
 #include "sirena_sensors.h"
+#include "sdkconfig.h"
+#include "usb_mic.h"
 
 /* Contents of txt/v3 neutral.txt, embedded by the component build. */
 extern const uint8_t nino_neutral_start[] asm("_binary_v3_neutral_txt_start");
@@ -46,6 +48,53 @@ static void play_local(nino_clip_t clip)
     nino_net_preempt(false);
 }
 
+#if CONFIG_USB4MIC_ENABLE
+/* Same floor the demo uses on the gained ReSpeaker stream. */
+#define USB_QUERY_FLOOR 920
+
+static esp_err_t voice_mic_read(void *mono_pcm, size_t bytes, size_t *got)
+{
+    if (mono_pcm == NULL || got == NULL || bytes < sizeof(int16_t)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *got = 0;
+    if (!usb_mic_ready()) {
+        usb_mic_reopen();
+        return ESP_ERR_INVALID_STATE;
+    }
+    int samples = (int)(bytes / sizeof(int16_t));
+    esp_err_t err = usb_mic_read((int16_t *)mono_pcm, samples);
+    if (err != ESP_OK) {
+        return err;
+    }
+    *got = (size_t)samples * sizeof(int16_t);
+    return ESP_OK;
+}
+
+static int voice_speech_floor(void)
+{
+    uint32_t boost = usb_mic_pcm_boost();
+    if (boost == 0) {
+        boost = 1;
+    }
+    return (int)(USB_QUERY_FLOOR * boost);
+}
+
+static int voice_vad_divisor(void)
+{
+    if (usb_mic_uac_open() && USB_MIC_SW_GAIN_NUM > 1) {
+        return USB_MIC_SW_GAIN_NUM;
+    }
+    return 1;
+}
+
+static int voice_level_boost(void)
+{
+    uint32_t boost = usb_mic_pcm_boost();
+    return boost == 0 ? 1 : (int)boost;
+}
+#endif
+
 static void start_network(bool speaker_ok)
 {
     if (speaker_ok) {
@@ -59,12 +108,26 @@ static void start_network(bool speaker_ok)
         nino_net_bind_audio(&ops);
     }
     nino_net_start();
-    if (speaker_ok) {
+#if CONFIG_USB4MIC_ENABLE
+    {
+        static const nino_server_mic_ops_t mic = {
+            .read_pcm = voice_mic_read,
+            .flush = usb_mic_flush,
+            .speech_floor = voice_speech_floor,
+            .vad_divisor = voice_vad_divisor,
+            .level_boost = voice_level_boost,
+        };
+        nino_server_bind_mic(&mic);
+        ESP_LOGI(TAG, "voice query uses the USB 4-mic");
+    }
+#elif speaker_ok
+    {
         static const nino_server_mic_ops_t mic = {
             .read_pcm = nino_speaker_read_pcm,
         };
         nino_server_bind_mic(&mic);
     }
+#endif
     char mac[13];
     nino_wifi_sta_mac_hex(mac);
     nino_server_link_start(mac);
@@ -166,7 +229,24 @@ static void body_task(void *arg)
         ESP_LOGE(TAG, "camera did not start");
     }
 
+    bool usb_mic_on = false;
+#if CONFIG_USB4MIC_ENABLE && CONFIG_USB4MIC_USB_PHY_ON_HEADER
+    if (usb_mic_phy_init_for_header() == ESP_OK) {
+        sirena_dxl_use_header_usb(true);
+        usb_mic_on = true;
+    } else {
+        ESP_LOGW(TAG, "USB header phy did not start; the 4-mic stays off");
+    }
+#elif CONFIG_USB4MIC_ENABLE
+    usb_mic_on = true;
+#endif
     bool servos_ok = sirena_dxl_start() == ESP_OK;
+    if (usb_mic_on) {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        if (usb_mic_start() != ESP_OK) {
+            ESP_LOGW(TAG, "USB 4-mic driver did not start");
+        }
+    }
     start_network(speaker_ok);
     if (speaker_ok) {
         play_local(NINO_CLIP_BOOT);
@@ -186,10 +266,8 @@ static void body_task(void *arg)
         ESP_LOGW(TAG, "neutral pose file had no positions");
     }
 
-    if (posed && speaker_ok) {
-        play_local(NINO_CLIP_HELLO);
-    } else if (!posed) {
-        ESP_LOGW(TAG, "neutral pose did not complete, so the hello clip stays quiet");
+    if (!posed) {
+        ESP_LOGW(TAG, "neutral pose did not complete");
     }
 
     ESP_LOGI(TAG, "ready");
@@ -197,6 +275,7 @@ static void body_task(void *arg)
 
     bool touch_down = false;
     bool obstacle = false;
+    bool hello_played = false;
     unsigned log_tick = 0;
     TickType_t next_sensor = 0;
     while (true) {
@@ -228,6 +307,10 @@ static void body_task(void *arg)
                     s_ir_blocked = false;
                 }
             }
+        }
+        if (speaker_ok && !hello_played && nino_wifi_sta_ready(NULL)) {
+            hello_played = true;
+            play_local(NINO_CLIP_HELLO);
         }
         if (speaker_ok) {
             nino_speaker_apply();

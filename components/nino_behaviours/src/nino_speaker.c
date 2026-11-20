@@ -218,12 +218,8 @@ esp_err_t nino_speaker_init(i2c_master_bus_handle_t bus)
     if (err == ESP_OK) {
         err = i2s_channel_init_std_mode(s_rx, &std_cfg);
     }
-    if (err == ESP_OK) {
-        err = i2s_channel_enable(s_tx);
-    }
-    if (err == ESP_OK) {
-        err = i2s_channel_enable(s_rx);
-    }
+    /* Leave both channels disabled. The codec enables them on open.
+     * Enabling here makes the next open disable a channel that is already off. */
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S start failed: %s", esp_err_to_name(err));
         return err;

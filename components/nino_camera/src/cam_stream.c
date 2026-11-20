@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <string.h>
@@ -63,6 +64,9 @@ static uint32_t s_width;
 static uint32_t s_height;
 static int s_fd = -1;
 static uint8_t *s_cap[CAP_BUFS];
+static volatile bool s_session_active;
+static volatile bool s_streaming;
+static TaskHandle_t s_cap_task;
 
 static int align16(int v)
 {
@@ -126,6 +130,73 @@ bool cam_stream_copy_latest(uint8_t *dst, size_t dst_cap, size_t *out_len, uint3
     return copy_latest(dst, dst_cap, out_len, out_seq) == ESP_OK;
 }
 
+void cam_stream_set_session_active(bool active)
+{
+    if (s_cap_task == NULL) {
+        if (active) {
+            ESP_LOGW(TAG, "Camera session on requested, capture is not running");
+        }
+        s_session_active = false;
+        return;
+    }
+    if (s_session_active == active) {
+        return;
+    }
+    s_session_active = active;
+    xTaskNotifyGive(s_cap_task);
+    ESP_LOGI(TAG, "Camera session %s", active ? "on" : "off");
+}
+
+bool cam_stream_session_is_active(void)
+{
+    return s_session_active;
+}
+
+bool cam_stream_is_streaming(void)
+{
+    return s_streaming;
+}
+
+static bool stream_on(void)
+{
+    for (int i = 0; i < CAP_BUFS; i++) {
+        struct v4l2_buffer buf = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            .memory = V4L2_MEMORY_MMAP,
+            .index = (uint32_t)i,
+        };
+        if (ioctl(s_fd, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "QBUF %d failed errno=%d", i, errno);
+            int off = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            ioctl(s_fd, VIDIOC_STREAMOFF, &off);
+            return false;
+        }
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGE(TAG, "STREAMON failed errno=%d", errno);
+        ioctl(s_fd, VIDIOC_STREAMOFF, &type);
+        return false;
+    }
+    s_streaming = true;
+    ESP_LOGI(TAG, "CSI streaming for voice session");
+    return true;
+}
+
+static void stream_off(void)
+{
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
+        ESP_LOGW(TAG, "STREAMOFF errno=%d", errno);
+    }
+    s_streaming = false;
+    if (s_mu != NULL && xSemaphoreTake(s_mu, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_latest = -1;
+        xSemaphoreGive(s_mu);
+    }
+    ESP_LOGI(TAG, "CSI stopped");
+}
+
 static void capture_task(void *arg)
 {
     (void)arg;
@@ -148,7 +219,26 @@ static void capture_task(void *arg)
 
     uint32_t frames = 0;
     int64_t t0 = esp_timer_get_time();
+    bool on = false;
+    ESP_LOGI(TAG, "CSI idle until a voice session");
     while (1) {
+        if (!s_session_active) {
+            if (on) {
+                stream_off();
+                on = false;
+            }
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            continue;
+        }
+        if (!on) {
+            if (!stream_on()) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                continue;
+            }
+            on = true;
+            frames = 0;
+            t0 = esp_timer_get_time();
+        }
         struct v4l2_buffer buf = {.type = type, .memory = V4L2_MEMORY_MMAP};
         if (ioctl(s_fd, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "DQBUF failed");
@@ -247,7 +337,6 @@ esp_err_t cam_stream_start(void)
         ESP_RETURN_ON_FALSE(ioctl(s_fd, VIDIOC_QUERYBUF, &buf) == 0, ESP_FAIL, TAG, "QUERYBUF");
         s_cap[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, s_fd, buf.m.offset);
         ESP_RETURN_ON_FALSE(s_cap[i] != MAP_FAILED, ESP_FAIL, TAG, "mmap");
-        ESP_RETURN_ON_FALSE(ioctl(s_fd, VIDIOC_QBUF, &buf) == 0, ESP_FAIL, TAG, "QBUF");
     }
 
     jpeg_encode_engine_cfg_t eng = {.timeout_ms = 200};
@@ -263,10 +352,7 @@ esp_err_t cam_stream_start(void)
         ESP_RETURN_ON_FALSE(s_ring[i].data != NULL, ESP_ERR_NO_MEM, TAG, "ring slot");
     }
 
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ESP_RETURN_ON_FALSE(ioctl(s_fd, VIDIOC_STREAMON, &type) == 0, ESP_FAIL, TAG, "STREAMON");
-
-    BaseType_t ok = xTaskCreatePinnedToCore(capture_task, "imx219", 8192, NULL, 6, NULL, 1);
+    BaseType_t ok = xTaskCreatePinnedToCore(capture_task, "imx219", 8192, NULL, 6, &s_cap_task, 1);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "task");
     ESP_LOGI(TAG, "capture and JPEG on core 1, %d-slot ring", RING_SLOTS);
     return ESP_OK;

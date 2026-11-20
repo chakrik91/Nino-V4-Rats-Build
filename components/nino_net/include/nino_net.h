@@ -34,8 +34,33 @@ void nino_wifi_sta_mac_hex(char out[13]);
 /* True once the STA has an IP. Fills the MAC when out is not NULL. */
 bool nino_wifi_sta_ready(char mac_hex[13]);
 
+/* Current radio mode, AP address, STA address, saved SSID, and whether the STA has an IP. */
+void nino_wifi_link_status(char *mode, size_t mode_len, char *ap_ip, size_t ap_len,
+                           char *sta_ip, size_t sta_len, char *ssid, size_t ssid_len,
+                           bool *sta_connected);
+
+/* Save the station name and password, then join. An open network uses an empty password. */
+esp_err_t nino_wifi_connect(const char *ssid, const char *password);
+
+/* ap, sta, or both. The softAP name is ESP32_P4_CAM. */
+esp_err_t nino_wifi_set_mode(const char *mode);
+
+/* Leave the station. The saved name is kept. */
+esp_err_t nino_wifi_disconnect(void);
+
+/* Clear the saved station, boot the softAP, and restart. */
+esp_err_t nino_wifi_setup(void);
+
 typedef struct {
     esp_err_t (*read_pcm)(void *mono_pcm, size_t bytes, size_t *got);
+    /* Drop queued samples when a listen opens. NULL when the mic has no queue. */
+    void (*flush)(void);
+    /* Mean-absolute floor for one 20 ms frame. NULL keeps the codec floor. */
+    int (*speech_floor)(void);
+    /* Divide the frame by this before ESP-SR VAD. NULL or 1 leaves it. */
+    int (*vad_divisor)(void);
+    /* Scale tick rejection with the capture gain. NULL means 1. */
+    int (*level_boost)(void);
 } nino_server_mic_ops_t;
 
 /* Mic used by the voice socket. Call before nino_server_link_start(). */
@@ -46,6 +71,15 @@ void nino_server_link_start(const char *device_id);
 
 /* Open /voice-query. Safe from the console, the wake word, or a control "listen" command. */
 void nino_server_link_open_voice(void);
+
+/* Wake word hit: count the turn and open the voice socket. */
+void nino_voice_on_wake(void);
+
+/* Once a second while Ok Nino is armed and a voice URL is configured. */
+void nino_voice_idle_tick(void);
+
+/* After a session, when the wake word may be scored again. */
+void nino_voice_rearm_tick(void);
 
 /* True while a voice session owns the microphone. */
 bool nino_server_voice_active(void);

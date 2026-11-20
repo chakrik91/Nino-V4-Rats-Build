@@ -55,7 +55,12 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 # CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
 
 # U2D2 on the USB host port. The adapter is often behind a hub.
+# The 4-mic uses the header full-speed PHY (GPIO 24/25) beside that hub.
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
+CONFIG_USB4MIC_ENABLE=y
+CONFIG_USB4MIC_USB_PHY_ON_HEADER=y
+CONFIG_USB4MIC_USB_DM_GPIO=24
+CONFIG_USB4MIC_USB_DP_GPIO=25
 
 # App audio is a WebSocket on the HTTP server. The NimBLE host stores Wi-Fi
 # credentials, so its stack is larger than the default.
@@ -92,7 +97,8 @@ CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
 CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
 
-# NiNO server. Remote host stays empty. voice connect stores the local URL.
+# NiNO server. Remote mode is the boot default. voice connect stores the local URL.
 CONFIG_NINO_SERVER_PORT=8000
+CONFIG_NINO_REMOTE_HOST="106.51.70.71"
 CONFIG_NINO_REMOTE_PORT=8000
 CONFIG_NINO_LOCAL_PORT=8000

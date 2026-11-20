@@ -347,6 +347,34 @@ dependencies:
     - esp32h4
     - linux
     version: 1.6.1
+  espressif/usb_host_uac:
+    component_hash: 02f7e669b4dae033347e4523acaed4b8c402290a887878d396811c4bee47cc46
+    dependencies:
+    - name: espressif/cmake_utilities
+      registry_url: https://components.espressif.com
+      require: private
+      version: 0.5.*
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/usb
+      registry_url: https://components.espressif.com
+      require: public
+      rules:
+      - if: idf_version >=6.0
+      - if: target not in ["linux"]
+      version: ^1.0.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32s31
+    - esp32p4
+    - esp32h4
+    - linux
+    version: 1.5.0
   espressif/usb_host_uvc:
     component_hash: 183e5737a457f2e8d6b2cc6fa5a1ba6faa5f77e1b7d64f3fe57462ccf2a38e17
     dependencies:
@@ -416,8 +444,9 @@ direct_dependencies:
 - espressif/esp_wifi_remote
 - espressif/mdns
 - espressif/usb
+- espressif/usb_host_uac
 - idf
 - mushbraindave/esp_cam_sensor_imx
-manifest_hash: 8e425eae1e0a393833ec8ef4c799c7e3004b6ec2728bed7463dd13db8beb4c6d
+manifest_hash: c647c989d49980eb17a8d9e479fb1ffa9873ea05c7b821cf0960f29e1f8a1b7b
 target: esp32p4
 version: 3.0.0

@@ -1,0 +1,30 @@
+menu "NiNO USB microphone"
+
+    config USB4MIC_ENABLE
+        bool "USB 4-mic on the GPIO header (voice query input)"
+        default y
+        help
+            Capture the voice query from a USB UAC microphone on GPIO 24/25.
+            The onboard codec stays the speaker and the wake-word mic.
+
+    config USB4MIC_USB_PHY_ON_HEADER
+        bool
+        depends on USB4MIC_ENABLE
+        default y
+        help
+            Route the full-speed USB PHY to the 40-pin header, beside the
+            high-speed port used by the U2D2 hub.
+
+    config USB4MIC_USB_DM_GPIO
+        int "USB D- GPIO (header mic)"
+        depends on USB4MIC_USB_PHY_ON_HEADER
+        default 24
+        range 0 56
+
+    config USB4MIC_USB_DP_GPIO
+        int "USB D+ GPIO (header mic)"
+        depends on USB4MIC_USB_PHY_ON_HEADER
+        default 25
+        range 0 56
+
+endmenu

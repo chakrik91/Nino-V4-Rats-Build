@@ -14,9 +14,11 @@ config NINO_SERVER_PORT
 
 config NINO_REMOTE_HOST
     string "Remote NiNO server host"
-    default ""
+    default "106.51.70.71"
     help
-        Used in remote mode when NVS has no remote URL. Leave empty.
+        Public server used on boot in remote mode when NVS has no remote URL.
+        A fresh board has no saved mode, so it is remote and opens
+        ws://<this host>:<port>/voice-query without voice connect.
         This server is plain ws, so the port below is 8000 and TLS stays off.
 
 config NINO_REMOTE_PORT

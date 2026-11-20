@@ -157,6 +157,7 @@ static SemaphoreHandle_t s_done;
 static TaskHandle_t s_client_task;
 static esp_err_t s_result;
 static bool s_started;
+static bool s_header_usb;
 static volatile bool s_client_ready;
 static volatile uint8_t s_expect_id;
 static volatile uint8_t s_status_error;
@@ -1218,6 +1219,13 @@ static void usb_client_task(void *arg)
     }
 }
 
+void sirena_dxl_use_header_usb(bool header_phy)
+{
+    if (!s_started) {
+        s_header_usb = header_phy;
+    }
+}
+
 esp_err_t sirena_dxl_start(void)
 {
     if (s_started) {
@@ -1243,13 +1251,19 @@ esp_err_t sirena_dxl_start(void)
     ESP_LOGW(TAG, "USB hubs are off; a U2D2 behind a hub will not enumerate");
 #endif
 
-    /* peripheral_map 0 keeps the default port. On the P4 that is the High-Speed host. */
+    /*
+     * peripheral_map 0 keeps the default port. On the P4 that is the High-Speed host.
+     * The header mic brings up both PHYs first, so the host must not replace them.
+     */
     const usb_host_config_t host_config = {
-        .skip_phy_setup = false,
+        .skip_phy_setup = s_header_usb,
         .root_port_unpowered = false,
         .intr_flags = ESP_INTR_FLAG_LOWMED,
-        .peripheral_map = 0,
+        .peripheral_map = s_header_usb ? (uint32_t)((1u << 0) | (1u << 1)) : 0,
     };
+    if (s_header_usb) {
+        ESP_LOGI(TAG, "USB host: header mic and J18 hub");
+    }
     ESP_RETURN_ON_ERROR(usb_host_install(&host_config), TAG, "USB host install failed");
 
     if (xTaskCreatePinnedToCore(usb_host_lib_task, "usb_host_lib", USB_HOST_TASK_STACK,

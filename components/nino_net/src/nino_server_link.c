@@ -6,6 +6,8 @@
  */
 #include "nino_net_priv.h"
 
+#include <stdarg.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,18 +42,30 @@ static const char *TAG = "nino_link";
 
 #define WAV_MAX          (384 * 1024)
 #define JPEG_MAX         (512 * 1024)
-#define UTT_MAX_PCM      (16000 * 8 * 2)
+#define UTT_MAX_PCM      (16000 * 10 * 2)
 #define UTT_MIN_PCM      1600
 #define FRAME_SAMPLES    320
 #define FRAME_MS         20
-/* Same listen rules as the demo's energy endpoint. A click is not a question. */
+/* Same listen rules as the demo. A click is not a question. */
 #define SPEECH_START_FRAMES 10
-#define SILENCE_FRAMES   37
-/* Demo energy gate, then ESP-SR VAD mode 3. A tick is not speech. */
-#define SPEECH_FLOOR     80
+#define STRONG_MULT      3
+#define SILENCE_SETS     3
+#define EOU_DEFAULT_MS   750
+#define EOU_MIN_MS       500
+#define EOU_MAX_MS       1500
+#define EOU_MARGIN_MS    350
+#define PREROLL_FRAMES   20
+/* Ungained floor, clamped like the demo (1–220). The USB mic replaces this. */
+#define SPEECH_FLOOR     120
+#define ENERGY_MIN       1
+#define ENERGY_MAX       220
 #define VOICED_NEED_MS   200
+#define SPEECH_MAX_MS    10000
+#define WAIT_SPEECH_US   30000000LL
 #define GREET_DISCARD_MS 1200
 #define REPLY_DISCARD_MS 500
+/* Inside the server's 90 s LAN / 300 s remote idle limit. */
+#define HEARTBEAT_US     15000000LL
 #define LINK_STACK       20480
 #define MIC_STACK        8192
 #define DISCOVERY_STACK  5120
@@ -88,6 +102,15 @@ static char s_host[128];
 static int s_port;
 static bool s_mode_local;
 static char s_session[16];
+static uint32_t s_voice_turn;
+static volatile bool s_rearm_pending;
+static bool s_await_greet;
+static int s_log_end;
+static int s_log_stream;
+static char s_log_eye[32];
+static int s_slice_n;
+static unsigned s_slice_ms;
+static int s_discard_ms;
 
 static esp_websocket_client_handle_t s_dev;
 static volatile bool s_dev_up;
@@ -104,6 +127,7 @@ static size_t s_jpeg_len;
 static uint32_t s_jpeg_seq;
 static bool s_jpeg_pending;
 static int s_jpeg_sent;
+static bool s_cam_logged;
 
 static esp_websocket_client_handle_t s_voice;
 static volatile bool s_voice_up;
@@ -122,7 +146,12 @@ static volatile bool s_barge_arm;
 static volatile bool s_goodbye;
 static int64_t s_goodbye_us;
 static bool s_goodbye_saw;
+/* True only after the farewell WAV itself is queued, not a clip already playing. */
+static bool s_farewell_have;
+static int64_t s_farewell_play_us;
 static volatile bool s_end_session;
+/* Play the farewell, then drop the voice socket and wait for Ok Nino. */
+static volatile bool s_farewell;
 static volatile bool s_tts_end;
 static volatile bool s_arm_listen;
 static int64_t s_arm_listen_us;
@@ -156,11 +185,43 @@ static int s_vol_percent;
 static volatile bool s_battery_req;
 static volatile bool s_nack;
 
-static volatile int s_wake_energy = 800;
+static volatile int s_wake_energy = SPEECH_FLOOR;
 static int64_t s_discard_until_us;
 static bool s_greet_listen = true;
 static vad_handle_t s_vad;
-static volatile int s_continue_energy = 400;
+static volatile int s_continue_energy = SPEECH_FLOOR;
+
+static int clamp_energy(int energy)
+{
+    if (energy < ENERGY_MIN) {
+        return ENERGY_MIN;
+    }
+    if (energy > ENERGY_MAX) {
+        return ENERGY_MAX;
+    }
+    return energy;
+}
+
+static int wav_bytes_owed(void);
+
+static void voice_log(uint32_t turn, const char *stage, const char *fmt, ...)
+{
+    char detail[220];
+    detail[0] = '\0';
+    if (fmt != NULL && fmt[0] != '\0') {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(detail, sizeof detail, fmt, ap);
+        va_end(ap);
+    }
+    if (detail[0] != '\0') {
+        ESP_LOG_LEVEL(ESP_LOG_INFO, "voice_ast", "NINO VOICE | turn=%" PRIu32 " | %-8s | %s",
+                      turn, stage, detail);
+    } else {
+        ESP_LOG_LEVEL(ESP_LOG_INFO, "voice_ast", "NINO VOICE | turn=%" PRIu32 " | %-8s |",
+                      turn, stage);
+    }
+}
 
 static volatile bool s_music_run;
 static volatile bool s_music_abort;
@@ -592,10 +653,11 @@ static void load_stored_url(void)
         s_url_gen = 1;
     }
     unlock();
-    ESP_LOGI(TAG, "server mode %s local %s remote %s",
+    ESP_LOGI(TAG, "server mode %s local %s remote %s active %s",
              s_mode_local ? "local" : "remote",
              s_local_url[0] != '\0' ? s_local_url : "(none)",
-             s_remote_url[0] != '\0' ? s_remote_url : "(none)");
+             s_remote_url[0] != '\0' ? s_remote_url : "(none)",
+             s_stored[0] != '\0' ? s_stored : "(none)");
 }
 
 static void destroy_dev(void);
@@ -697,13 +759,20 @@ static void close_voice(void)
     s_goodbye = false;
     s_goodbye_us = 0;
     s_goodbye_saw = false;
+    s_farewell_have = false;
+    s_farewell_play_us = 0;
     s_end_session = false;
+    s_farewell = false;
     s_tts_end = false;
     s_arm_listen = false;
     s_greet_listen = true;
     s_listen_when_idle = false;
     s_no_relisten = false;
     s_reply_audio = false;
+    s_rearm_pending = s_voice_turn > 0;
+    s_jpeg_pending = false;
+    s_cam_logged = false;
+    cam_stream_set_session_active(false);
     destroy_voice();
     if (s_voice_req != req) {
         s_want_voice = true;
@@ -744,9 +813,67 @@ static void ensure_device(void)
     }
 }
 
+static void begin_farewell(const char *why)
+{
+    bool first = !s_farewell;
+    s_farewell = true;
+    s_end_session = true;
+    s_no_relisten = true;
+    s_cap_mode = CAP_IDLE;
+    s_arm_listen = false;
+    s_listen_when_idle = false;
+    s_tts_end = false;
+    /* A clip already in the speaker is the previous answer. Wait for the
+     * farewell WAV that follows this message, then play it, then close. */
+    if (first) {
+        s_goodbye_us = esp_timer_get_time();
+        s_goodbye_saw = false;
+        s_farewell_have = false;
+        s_farewell_play_us = 0;
+    }
+    ESP_LOGI(TAG, "session ending (%s)", why);
+}
+
+/* The farewell clip may still be queued after the server drops the voice socket. */
+static void service_farewell(void)
+{
+    bool busy = playback_busy();
+    int64_t now = esp_timer_get_time();
+    if (s_goodbye_us == 0) {
+        s_goodbye_us = now;
+    }
+    if (!s_farewell_have) {
+        /* The clip follows the goodbye JSON at once. Still assembling means
+         * another piece is on the way. Otherwise do not sit for 15 s. */
+        int64_t wait_us = wav_bytes_owed() > 0 ? 8000000LL : 2500000LL;
+        if (now - s_goodbye_us > wait_us) {
+            ESP_LOGI(TAG, "farewell finished without audio, waiting for Ok Nino");
+            close_voice();
+        }
+        return;
+    }
+    if (s_reply_gapless && !s_tts_end) {
+        if (busy) {
+            s_goodbye_saw = true;
+        }
+        return;
+    }
+    if (busy) {
+        s_goodbye_saw = true;
+        return;
+    }
+    /* Queued, and the speaker has since gone idle. If that clip never showed
+     * as busy, still leave after a few seconds so wake can start again. */
+    if (s_goodbye_saw || (s_farewell_play_us != 0 && now - s_farewell_play_us > 3000000)) {
+        voice_log(s_voice_turn, "SESSION", "ended after TTS id=%s", s_session);
+        ESP_LOGI(TAG, "farewell finished, waiting for Ok Nino");
+        close_voice();
+    }
+}
+
 static void ensure_voice(void)
 {
-    if (!s_want_voice || !s_dev_up) {
+    if (s_farewell || !s_want_voice || !s_dev_up) {
         return;
     }
     int64_t now = esp_timer_get_time();
@@ -763,7 +890,10 @@ static void ensure_voice(void)
             s_goodbye = false;
             s_goodbye_us = 0;
             s_goodbye_saw = false;
+            s_farewell_have = false;
+            s_farewell_play_us = 0;
             s_end_session = false;
+            s_farewell = false;
             s_tts_end = false;
             s_arm_listen = false;
             s_greet_listen = true;
@@ -778,12 +908,14 @@ static void ensure_voice(void)
                  "&device_wake=1&local_vad=1&tts_stream=1",
                  s_scheme, s_host, s_port, s_mac, s_session);
         ESP_LOGI(TAG, "voice %s", url);
+        ESP_LOGI("nino_vws", "connecting %s", url);
         s_voice_dead = false;
         s_voice_started_us = now;
         esp_websocket_client_handle_t client = open_ws(url, (void *)2);
         if (client == NULL) {
             s_voice_retry_us = now;
             ESP_LOGW(TAG, "voice socket did not start");
+            voice_log(s_voice_turn, "FAIL", "stage=ws_open err=no_client");
             return;
         }
         xSemaphoreTake(s_voice_mu, portMAX_DELAY);
@@ -810,7 +942,9 @@ static bool begin_listen(void)
     s_barge_arm = false;
     int drop_ms = s_greet_listen ? GREET_DISCARD_MS : REPLY_DISCARD_MS;
     s_greet_listen = false;
+    s_discard_ms = drop_ms;
     s_discard_until_us = esp_timer_get_time() + (int64_t)drop_ms * 1000;
+    voice_log(s_voice_turn, "MIC", "server mic_open — blue listen");
     ESP_LOGI(TAG, "mic open, dropping %d ms of speaker tail", drop_ms);
     return true;
 }
@@ -838,7 +972,7 @@ static void service_device_io(void)
             ESP_LOGI(TAG, "hello %s mode %s", s_mac, s_mode_local ? "local" : "remote");
         }
     }
-    if (s_last_hb_us != 0 && now - s_last_hb_us >= 15000000) {
+    if (s_last_hb_us != 0 && now - s_last_hb_us >= HEARTBEAT_US) {
         if (dev_send_text("{\"type\":\"heartbeat\"}") > 0) {
             s_last_hb_us = now;
         }
@@ -859,6 +993,9 @@ static void service_device_io(void)
         if (dev_send_text("{\"type\":\"play_wav_nack\",\"error\":\"size\"}") > 0) {
             s_nack = false;
         }
+    }
+    if (!cam_stream_session_is_active() || !cam_stream_is_streaming()) {
+        return;
     }
     if (s_last_jpeg_us != 0 && now - s_last_jpeg_us < 500000) {
         return;
@@ -887,7 +1024,12 @@ static void service_device_io(void)
     if (n > 0) {
         s_jpeg_pending = false;
         s_jpeg_sent++;
-        if (s_jpeg_sent == 1 || (s_jpeg_sent % 20) == 0) {
+        bool first = !s_cam_logged;
+        if (first) {
+            s_cam_logged = true;
+            voice_log(s_voice_turn, "CAMERA", "streaming");
+        }
+        if (first || (s_jpeg_sent % 20) == 0) {
             ESP_LOGI(TAG, "jpeg %u bytes", (unsigned)s_jpeg_len);
         }
     }
@@ -919,12 +1061,19 @@ static void service_prompt(void)
 
 static void service_voice_state(void)
 {
+    if (s_farewell) {
+        service_farewell();
+        return;
+    }
     if (s_voice == NULL || !s_voice_up) {
         return;
     }
     if (s_send_ready) {
+        cam_stream_set_session_active(true);
         if (voice_send_text("{\"type\":\"ready\"}") > 0) {
             s_send_ready = false;
+            s_await_greet = true;
+            voice_log(s_voice_turn, "READY", "center hold — waiting GREET");
             ESP_LOGI(TAG, "voice ready");
         }
     }
@@ -1170,16 +1319,16 @@ static void handle_device_text(const char *json)
     if (type_is(json, "wake_energy")) {
         int energy = 0;
         if (json_int(json, "energy", &energy) && energy > 0) {
-            s_wake_energy = energy;
-            ESP_LOGI(TAG, "wake energy %d", energy);
+            s_wake_energy = clamp_energy(energy);
+            ESP_LOGI(TAG, "wake energy %d", (int)s_wake_energy);
         }
         return;
     }
     if (type_is(json, "continue_energy")) {
         int energy = 0;
         if (json_int(json, "energy", &energy) && energy > 0) {
-            s_continue_energy = energy;
-            ESP_LOGI(TAG, "continue energy %d", energy);
+            s_continue_energy = clamp_energy(energy);
+            ESP_LOGI(TAG, "continue energy %d", (int)s_continue_energy);
         }
         return;
     }
@@ -1210,10 +1359,23 @@ static void handle_voice_text(const char *json)
         s_reply_gapless = stream;
         s_cap_mode = CAP_IDLE;
         if (end_session) {
-            s_end_session = true;
             again = false;
         }
         s_no_relisten = !again;
+        s_log_end = end_session ? 1 : 0;
+        s_log_stream = stream ? 1 : 0;
+        s_log_eye[0] = '\0';
+        json_str(json, "eye_expression", s_log_eye, sizeof s_log_eye);
+        s_slice_n = 0;
+        s_slice_ms = 0;
+        ESP_LOGI(TAG, "reply end_session=%d mic_open=%d continue=%d stream=%d",
+                 end_session ? 1 : 0, mic_open ? 1 : 0, cont ? 1 : 0, stream ? 1 : 0);
+        /* end_session is the close. Both listen flags false means the same:
+         * play this clip, then wait for the wake word. The control socket stays. */
+        if (!again) {
+            begin_farewell(end_session ? "goodbye" : "mic closed");
+            return;
+        }
         if (!stream) {
             s_arm_listen = true;
             s_arm_listen_us = esp_timer_get_time();
@@ -1223,16 +1385,25 @@ static void handle_voice_text(const char *json)
     }
     if (type_is(json, "tts_end")) {
         s_tts_end = true;
+        if (s_slice_n >= 2) {
+            voice_log(s_voice_turn, "REPLY", "opening joined %d slices %u ms",
+                      s_slice_n, s_slice_ms);
+        }
+        s_slice_n = 0;
+        s_slice_ms = 0;
         if (end_session) {
-            s_end_session = true;
+            begin_farewell("goodbye");
         }
         return;
     }
     if (type_is(json, "skip")) {
         s_cap_mode = CAP_IDLE;
+        bool mic_open = false;
+        json_bool(json, "mic_open", &mic_open);
+        voice_log(s_voice_turn, "SKIP", "end_session=%d mic_open=%d",
+                  end_session ? 1 : 0, (mic_open || !end_session) ? 1 : 0);
         if (end_session) {
-            s_end_session = true;
-            s_goodbye = true;
+            begin_farewell("goodbye");
         } else {
             s_listen_when_idle = true;
         }
@@ -1267,6 +1438,78 @@ static void take_text(char *buf, int *len, int cap, const esp_websocket_event_da
     }
 }
 
+/* Bytes still needed for the WAV already in s_reply. 0 means it is not a
+ * split file (or the header is not in yet). The server sends one WAV as
+ * several binary messages, 32 KB each; only the first starts with RIFF. */
+static int wav_bytes_owed(void)
+{
+    if (s_reply == NULL || s_reply_got < 12 || memcmp(s_reply, "RIFF", 4) != 0 ||
+        memcmp(s_reply + 8, "WAVE", 4) != 0) {
+        return 0;
+    }
+    uint32_t sz = rd32(s_reply + 4);
+    if (sz < 36 || sz > (uint32_t)WAV_MAX - 8) {
+        return 0;
+    }
+    int total = (int)sz + 8;
+    if (s_reply_got >= total) {
+        return 0;
+    }
+    return total - s_reply_got;
+}
+
+static void queue_reply_wav(void)
+{
+    if (s_reply == NULL || s_reply_got < 44 || memcmp(s_reply, "RIFF", 4) != 0) {
+        s_reply_got = 0;
+        return;
+    }
+    int use = s_reply_got;
+    if (s_reply_got >= 12 && memcmp(s_reply + 8, "WAVE", 4) == 0) {
+        uint32_t sz = rd32(s_reply + 4);
+        if (sz >= 36 && sz <= (uint32_t)WAV_MAX - 8) {
+            int total = (int)sz + 8;
+            if (use > total) {
+                use = total;
+            }
+        }
+    }
+    esp_err_t err = nino_wav_enqueue(s_reply, (size_t)use, s_reply_gapless);
+    if (err == ESP_OK) {
+        s_reply_audio = true;
+        s_barge_arm = !s_farewell;
+        if (s_farewell) {
+            s_farewell_have = true;
+            if (s_farewell_play_us == 0) {
+                s_farewell_play_us = esp_timer_get_time();
+            }
+            s_goodbye_saw = playback_busy();
+        }
+        {
+            const char *eye = s_log_eye[0] != '\0' ? s_log_eye : "idle";
+            unsigned play_ms = use > 44 ? (unsigned)((use - 44) / 32) : 0;
+            if (s_farewell) {
+                voice_log(s_voice_turn, "GOODBYE", "bytes=%d end_session=1", use);
+            } else if (s_await_greet) {
+                voice_log(s_voice_turn, "GREET", "bytes=%d end_session=%d eye=%s stream=%d",
+                          use, s_log_end, eye, s_log_stream);
+                s_await_greet = false;
+            } else {
+                voice_log(s_voice_turn, "REPLY", "bytes=%d end_session=%d eye=%s stream=%d",
+                          use, s_log_end, eye, s_log_stream);
+            }
+            if (s_log_stream) {
+                s_slice_n++;
+                s_slice_ms += play_ms;
+            }
+        }
+        ESP_LOGI(TAG, "reply wav %d bytes", use);
+    } else {
+        ESP_LOGW(TAG, "reply queue %s (%d bytes)", esp_err_to_name(err), use);
+    }
+    s_reply_got = 0;
+}
+
 static void take_voice_bin(const esp_websocket_event_data_t *ev)
 {
     if (ev->data_ptr == NULL || ev->data_len <= 0) {
@@ -1279,13 +1522,24 @@ static void take_voice_bin(const esp_websocket_event_data_t *ev)
     if (s_reply == NULL) {
         return;
     }
+    bool more_of_frame = false;
     if (ev->payload_offset == 0) {
-        s_reply_got = 0;
+        bool next_riff = ev->data_len >= 12 && memcmp(ev->data_ptr, "RIFF", 4) == 0;
+        if (wav_bytes_owed() > 0 && !next_riff) {
+            /* Next piece of the WAV already started. */
+        } else {
+            if (s_reply_got >= 44) {
+                queue_reply_wav();
+            }
+            s_reply_got = 0;
+        }
     }
     int room = WAV_MAX - s_reply_got;
     int n = ev->data_len;
     if (n > room) {
-        n = room;
+        ESP_LOGW(TAG, "reply wav dropped, %d bytes does not fit", s_reply_got + ev->data_len);
+        s_reply_got = 0;
+        return;
     }
     if (n > 0) {
         memcpy(s_reply + s_reply_got, ev->data_ptr, (size_t)n);
@@ -1293,19 +1547,16 @@ static void take_voice_bin(const esp_websocket_event_data_t *ev)
     }
     int end = ev->payload_offset + ev->data_len;
     if (ev->payload_len > 0 && end < ev->payload_len) {
+        more_of_frame = true;
+    }
+    int owed = wav_bytes_owed();
+    if (more_of_frame || owed > 0) {
+        if (!more_of_frame && owed > 0) {
+            ESP_LOGI(TAG, "reply wav %d bytes, %d still to come", s_reply_got, owed);
+        }
         return;
     }
-    if (s_reply_got >= 44 && memcmp(s_reply, "RIFF", 4) == 0) {
-        esp_err_t err = nino_wav_enqueue(s_reply, (size_t)s_reply_got, s_reply_gapless);
-        if (err == ESP_OK) {
-            s_reply_audio = true;
-            s_barge_arm = true;
-            ESP_LOGI(TAG, "reply wav %d bytes", s_reply_got);
-        } else {
-            ESP_LOGW(TAG, "reply queue %s", esp_err_to_name(err));
-        }
-    }
-    s_reply_got = 0;
+    queue_reply_wav();
 }
 
 static void on_ws(void *arg, esp_event_base_t base, int32_t id, void *event_data)
@@ -1318,6 +1569,13 @@ static void on_ws(void *arg, esp_event_base_t base, int32_t id, void *event_data
             s_voice_up = true;
             s_voice_dead = false;
             s_send_ready = true;
+            if (s_voice_turn == 0) {
+                s_voice_turn = 1;
+            }
+            ESP_LOGI("nino_vws", "stream WS connected");
+            voice_log(s_voice_turn, "WAKE", "detected=on-device greet=now camera=after ready");
+            voice_log(s_voice_turn, "SESSION",
+                      "id=%s stream=1 device_wake=1 local_vad=1 camera=on", s_session);
         } else {
             s_dev_up = true;
             s_dev_dead = false;
@@ -1333,6 +1591,7 @@ static void on_ws(void *arg, esp_event_base_t base, int32_t id, void *event_data
             s_voice_dead_us = esp_timer_get_time();
             s_reply_got = 0;
             s_cap_mode = CAP_IDLE;
+            ESP_LOGI("nino_vws", "stream WS disconnected");
         } else {
             s_dev_up = false;
             s_dev_dead = true;
@@ -1725,36 +1984,161 @@ static int frame_energy(const int16_t *pcm, size_t samples)
     return (int)(acc / (int64_t)samples);
 }
 
-/* A tick is a few huge samples. A voice stays loud across the frame. */
-static bool frame_is_tick(const int16_t *pcm, size_t samples, int mean)
+static int listen_floor(void)
 {
+    if (s_mic.speech_floor != NULL) {
+        int floor = s_mic.speech_floor();
+        if (floor > 0) {
+            return floor;
+        }
+    }
+    int floor = s_continue_energy;
+    if (floor < ENERGY_MIN) {
+        floor = SPEECH_FLOOR;
+    }
+    return floor;
+}
+
+static int listen_boost(void)
+{
+    if (s_mic.level_boost != NULL) {
+        int boost = s_mic.level_boost();
+        if (boost > 0) {
+            return boost;
+        }
+    }
+    return 1;
+}
+
+static int eou_timeout_ms(int max_pause_ms)
+{
+    int timeout = EOU_DEFAULT_MS;
+    if (max_pause_ms > 0) {
+        int raised = max_pause_ms + EOU_MARGIN_MS;
+        if (raised > timeout) {
+            timeout = raised;
+        }
+    }
+    if (timeout < EOU_MIN_MS) {
+        timeout = EOU_MIN_MS;
+    }
+    if (timeout > EOU_MAX_MS) {
+        timeout = EOU_MAX_MS;
+    }
+    return timeout;
+}
+
+/* A tick is a few huge samples. A voice stays loud across the frame. */
+static bool frame_is_tick(const int16_t *pcm, size_t samples, int mean, int boost)
+{
+    if (boost < 1) {
+        boost = 1;
+    }
     uint32_t peak = 0;
     unsigned hot = 0;
+    uint32_t hot_at = 8000U * (uint32_t)boost;
+    uint32_t peak_at = 12000U * (uint32_t)boost;
+    if (hot_at > 28000U) {
+        hot_at = 28000U;
+    }
+    if (peak_at > 30000U) {
+        peak_at = 30000U;
+    }
     for (size_t i = 0; i < samples; i++) {
         uint32_t a = (uint32_t)(pcm[i] < 0 ? -pcm[i] : pcm[i]);
         if (a > peak) {
             peak = a;
         }
-        if (a >= 8000) {
+        if (a >= hot_at) {
             hot++;
         }
     }
-    if (peak >= 12000 && hot <= 8) {
+    if (peak >= peak_at && hot <= 8) {
         return true;
     }
     return mean > 0 && (peak / (uint32_t)mean) >= 20 && hot <= 12;
 }
 
-/* Demo order: energy, then reject a tick, then ESP-SR VAD mode 3. */
-static bool frame_is_voice(int16_t *frame, size_t samples, int energy)
+/* Demo order: energy, then reject a tick, then ESP-SR VAD mode 3.
+ * The USB path is scored on the level before the software gain. */
+static bool frame_is_voice(int16_t *frame, size_t samples, int energy, int floor, int boost)
 {
-    if (energy < SPEECH_FLOOR || frame_is_tick(frame, samples, energy)) {
+    if (energy < floor || frame_is_tick(frame, samples, energy, boost)) {
         return false;
     }
     if (s_vad == NULL || samples < FRAME_SAMPLES) {
         return true;
     }
-    return vad_process(s_vad, frame, 16000, FRAME_MS) == VAD_SPEECH;
+    int divisor = 1;
+    if (s_mic.vad_divisor != NULL) {
+        divisor = s_mic.vad_divisor();
+        if (divisor < 1) {
+            divisor = 1;
+        }
+    }
+    if (divisor == 1) {
+        return vad_process(s_vad, frame, 16000, FRAME_MS) == VAD_SPEECH;
+    }
+    int16_t natural[FRAME_SAMPLES];
+    for (size_t i = 0; i < samples && i < FRAME_SAMPLES; i++) {
+        natural[i] = (int16_t)((int32_t)frame[i] / divisor);
+    }
+    return vad_process(s_vad, natural, 16000, FRAME_MS) == VAD_SPEECH;
+}
+
+typedef struct {
+    int frames;
+    int strong;
+    int valid_run;
+    int strong_sets;
+    int quiet_sets;
+    bool upload_ok;
+} query_set_t;
+
+/* One 200 ms set. A full set is ten strong frames and allows the upload.
+ * Three quiet sets in a row are the end of speech. */
+static void query_set_push(query_set_t *set, bool strong)
+{
+    set->frames++;
+    if (strong) {
+        set->strong++;
+    }
+    if (set->frames < SPEECH_START_FRAMES) {
+        return;
+    }
+    if (set->strong >= SPEECH_START_FRAMES) {
+        set->valid_run++;
+        set->strong_sets++;
+        set->quiet_sets = 0;
+        set->upload_ok = true;
+    } else if (set->strong <= 2) {
+        set->valid_run = 0;
+        set->quiet_sets++;
+    } else {
+        set->valid_run = 0;
+        set->quiet_sets = 0;
+    }
+    set->frames = 0;
+    set->strong = 0;
+}
+
+static size_t copy_preroll(int16_t *pcm, const int16_t *ring, int ring_pos, int ring_count)
+{
+    if (ring == NULL || ring_count <= 0) {
+        return 0;
+    }
+    size_t got = 0;
+    int oldest = (ring_pos + PREROLL_FRAMES - ring_count) % PREROLL_FRAMES;
+    for (int i = 0; i < ring_count; i++) {
+        int idx = (oldest + i) % PREROLL_FRAMES;
+        size_t n = FRAME_SAMPLES * sizeof(int16_t);
+        if (got + n > UTT_MAX_PCM) {
+            break;
+        }
+        memcpy((uint8_t *)pcm + got, ring + (idx * FRAME_SAMPLES), n);
+        got += n;
+    }
+    return got;
 }
 
 static void send_utterance(uint8_t *utt, size_t pcm_bytes, bool barge)
@@ -1768,10 +2152,30 @@ static void send_utterance(uint8_t *utt, size_t pcm_bytes, bool barge)
         voice_send_text("{\"type\":\"barge_in\"}");
     }
     int n = voice_send_bin(utt, 44 + pcm_bytes);
+    if (n > 0) {
+        ESP_LOGI("nino_vws", "Sent %u bytes to voice WS", (unsigned)(44 + pcm_bytes));
+    }
     ESP_LOGI(TAG, "%s utterance %u bytes (%s)", barge ? "barge" : "mic",
              (unsigned)pcm_bytes, n > 0 ? "sent" : "not sent");
     s_cap_mode = CAP_IDLE;
     s_barge_arm = false;
+}
+
+static void listen_reset(size_t *filled, int *streak, int *strong_ms, int *voiced_ms,
+                         int *quiet_ms, int *max_pause, int *intra_n, int *ring_pos,
+                         int *ring_count, bool *talking, query_set_t *sets)
+{
+    *filled = 0;
+    *streak = 0;
+    *strong_ms = 0;
+    *voiced_ms = 0;
+    *quiet_ms = 0;
+    *max_pause = 0;
+    *intra_n = 0;
+    *ring_pos = 0;
+    *ring_count = 0;
+    *talking = false;
+    memset(sets, 0, sizeof(*sets));
 }
 
 static void mic_task(void *arg)
@@ -1784,6 +2188,11 @@ static void mic_task(void *arg)
         return;
     }
     int16_t *pcm = (int16_t *)(utt + 44);
+    int16_t *ring = heap_caps_malloc(PREROLL_FRAMES * FRAME_SAMPLES * sizeof(int16_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ring == NULL) {
+        ring = malloc(PREROLL_FRAMES * FRAME_SAMPLES * sizeof(int16_t));
+    }
     if (s_vad == NULL) {
         s_vad = vad_create(VAD_MODE_3);
         if (s_vad == NULL) {
@@ -1793,63 +2202,87 @@ static void mic_task(void *arg)
         }
     }
     size_t filled = 0;
-    int hot = 0;
-    int quiet = 0;
+    int streak = 0;
     int strong_ms = 0;
+    int voiced_ms = 0;
+    int quiet_ms = 0;
+    int max_pause = 0;
+    int intra_n = 0;
+    int ring_pos = 0;
+    int ring_count = 0;
     bool talking = false;
+    bool flushed = false;
+    query_set_t sets;
+    memset(&sets, 0, sizeof sets);
     int64_t listen_us = 0;
-    bool barging = false;
 
     while (1) {
         if (!s_voice_up || s_mic.read_pcm == NULL) {
-            filled = 0;
-            hot = 0;
-            quiet = 0;
-            strong_ms = 0;
-            talking = false;
-            barging = false;
+            listen_reset(&filled, &streak, &strong_ms, &voiced_ms, &quiet_ms, &max_pause,
+                         &intra_n, &ring_pos, &ring_count, &talking, &sets);
+            flushed = false;
+            listen_us = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        bool listen = s_cap_mode == CAP_LISTEN;
         /* No AEC on this board, so the speaker is not a question. The demo
          * does the same when duplex is off. */
-        bool barge = false;
-        (void)barge;
-        if (!listen && !barge) {
-            filled = 0;
-            hot = 0;
-            quiet = 0;
-            strong_ms = 0;
-            talking = false;
-            barging = false;
+        if (s_cap_mode != CAP_LISTEN) {
+            listen_reset(&filled, &streak, &strong_ms, &voiced_ms, &quiet_ms, &max_pause,
+                         &intra_n, &ring_pos, &ring_count, &talking, &sets);
+            flushed = false;
             listen_us = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
+        }
+        if (!flushed) {
+            if (s_mic.flush != NULL) {
+                s_mic.flush();
+            }
+            flushed = true;
+            listen_reset(&filled, &streak, &strong_ms, &voiced_ms, &quiet_ms, &max_pause,
+                         &intra_n, &ring_pos, &ring_count, &talking, &sets);
         }
         int16_t frame[FRAME_SAMPLES];
         size_t got = 0;
-        if (s_mic.read_pcm(frame, sizeof frame, &got) != ESP_OK || got < sizeof(int16_t)) {
+        if (s_mic.read_pcm(frame, sizeof frame, &got) != ESP_OK || got < sizeof frame) {
+            static int64_t miss_us;
+            int64_t now = esp_timer_get_time();
+            if (miss_us == 0 || now - miss_us >= 2000000) {
+                ESP_LOGW(TAG, "voice mic has no samples");
+                miss_us = now;
+            }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
-        if (listen && esp_timer_get_time() < s_discard_until_us) {
-            filled = 0;
-            hot = 0;
-            quiet = 0;
-            strong_ms = 0;
-            talking = false;
+        if (esp_timer_get_time() < s_discard_until_us) {
+            listen_reset(&filled, &streak, &strong_ms, &voiced_ms, &quiet_ms, &max_pause,
+                         &intra_n, &ring_pos, &ring_count, &talking, &sets);
             listen_us = 0;
             continue;
         }
-        if (listen && listen_us == 0) {
+        if (listen_us == 0) {
             listen_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "listening");
+            voice_log(s_voice_turn, "MIC", "TTS ended — discarded %dms mic, not uploaded",
+                      s_discard_ms);
+            voice_log(s_voice_turn, "MIC",
+                      "open — discard %dms then ESP-SR VAD, upload 1 x %dms, end after %d quiet",
+                      s_discard_ms, SPEECH_START_FRAMES * FRAME_MS, SILENCE_SETS);
+            ESP_LOGI(TAG, "listening, energy floor %d", listen_floor());
         }
-        size_t samples = got / sizeof(int16_t);
-        int energy = frame_energy(frame, samples);
-        bool voice = frame_is_voice(frame, samples, energy);
-        if (listen && !talking) {
+        if (ring != NULL) {
+            memcpy(ring + (ring_pos * FRAME_SAMPLES), frame, sizeof frame);
+            ring_pos = (ring_pos + 1) % PREROLL_FRAMES;
+            if (ring_count < PREROLL_FRAMES) {
+                ring_count++;
+            }
+        }
+        int energy = frame_energy(frame, FRAME_SAMPLES);
+        int floor = listen_floor();
+        int boost = listen_boost();
+        bool voice = frame_is_voice(frame, FRAME_SAMPLES, energy, floor, boost);
+        bool strong = voice && energy >= floor * STRONG_MULT;
+        if (!talking) {
             static int64_t level_us;
             static int level_max;
             if (energy > level_max) {
@@ -1859,31 +2292,38 @@ static void mic_task(void *arg)
             if (level_us == 0) {
                 level_us = now;
             } else if (now - level_us >= 2000000) {
-                ESP_LOGI(TAG, "vad level %d", level_max);
+                ESP_LOGI(TAG, "vad level %d floor %d", level_max, floor);
                 level_max = 0;
                 level_us = now;
             }
-        }
-        if (!talking) {
             if (voice) {
-                hot++;
-                strong_ms += FRAME_MS;
-                if (filled + got <= UTT_MAX_PCM) {
-                    memcpy((uint8_t *)pcm + filled, frame, got);
-                    filled += got;
+                streak++;
+                if (strong) {
+                    strong_ms += FRAME_MS;
                 }
-                if (hot >= SPEECH_START_FRAMES) {
+                query_set_push(&sets, strong);
+                if (streak >= SPEECH_START_FRAMES) {
                     talking = true;
-                    quiet = 0;
+                    quiet_ms = 0;
+                    voiced_ms = SPEECH_START_FRAMES * FRAME_MS;
+                    filled = copy_preroll(pcm, ring, ring_pos, ring_count);
+                    voice_log(s_voice_turn, "VAD",
+                              "speech start after %dms energy=%d — silence starts at %dms",
+                              (int)((now - listen_us) / 1000), energy, EOU_DEFAULT_MS);
                     ESP_LOGI(TAG, "vad speech level %d", energy);
                 }
             } else {
-                hot = 0;
-                filled = 0;
+                streak = 0;
                 strong_ms = 0;
-                if (listen && listen_us != 0 && esp_timer_get_time() - listen_us > 30000000) {
+                sets.frames = 0;
+                sets.strong = 0;
+                if (now - listen_us > WAIT_SPEECH_US) {
+                    voice_log(s_voice_turn, "MIC", "closed — no speech in %dms silence",
+                              (int)(WAIT_SPEECH_US / 1000));
+                    voice_log(s_voice_turn, "MIC", "quiet 30s — goodbye");
                     voice_send_text("{\"type\":\"listen_timeout\"}");
                     s_goodbye = true;
+                    begin_farewell("listen timeout");
                     s_cap_mode = CAP_IDLE;
                     s_arm_listen = false;
                     s_tts_end = false;
@@ -1893,36 +2333,68 @@ static void mic_task(void *arg)
             }
             continue;
         }
-        if (filled + got <= UTT_MAX_PCM) {
-            memcpy((uint8_t *)pcm + filled, frame, got);
-            filled += got;
+        if (filled + sizeof frame <= UTT_MAX_PCM) {
+            memcpy((uint8_t *)pcm + filled, frame, sizeof frame);
+            filled += sizeof frame;
+        }
+        if (strong) {
+            strong_ms += FRAME_MS;
+        }
+        query_set_push(&sets, strong);
+        bool ended = false;
+        if (sets.quiet_sets >= SILENCE_SETS && voiced_ms >= VOICED_NEED_MS) {
+            ended = true;
+            voice_log(s_voice_turn, "VAD", "silence %d x %dms — end of speech",
+                      sets.quiet_sets, SPEECH_START_FRAMES * FRAME_MS);
+            ESP_LOGI(TAG, "vad silence %d x %d ms", sets.quiet_sets, SPEECH_START_FRAMES * FRAME_MS);
         }
         if (voice) {
-            strong_ms += FRAME_MS;
-            quiet = 0;
+            if (quiet_ms > 0) {
+                if (quiet_ms > max_pause) {
+                    max_pause = quiet_ms;
+                }
+                intra_n++;
+                voice_log(s_voice_turn, "VAD",
+                          "resume pause=%dms intra_max=%dms adaptive=%dms count=%d",
+                          quiet_ms, max_pause, eou_timeout_ms(max_pause), intra_n);
+            }
+            quiet_ms = 0;
+            voiced_ms += FRAME_MS;
         } else {
-            quiet++;
-        }
-        bool full = filled >= UTT_MAX_PCM;
-        if (quiet >= SILENCE_FRAMES || full) {
-            bool word = strong_ms >= VOICED_NEED_MS;
-            if (word) {
-                send_utterance(utt, filled, barging);
-            } else {
-                ESP_LOGI(TAG, "not a word, still listening");
-            }
-            filled = 0;
-            hot = 0;
-            quiet = 0;
-            strong_ms = 0;
-            talking = false;
-            barging = false;
-            if (word) {
-                listen_us = 0;
-            } else if (listen) {
-                listen_us = esp_timer_get_time();
+            quiet_ms += FRAME_MS;
+            if (quiet_ms >= eou_timeout_ms(max_pause) && voiced_ms >= VOICED_NEED_MS) {
+                ended = true;
+                voice_log(s_voice_turn, "VAD", "pause %dms — end of speech", quiet_ms);
+                ESP_LOGI(TAG, "vad pause %d ms", quiet_ms);
             }
         }
+        if (!ended && voiced_ms >= SPEECH_MAX_MS) {
+            ended = true;
+            ESP_LOGI(TAG, "vad speech cap %d ms", voiced_ms);
+        }
+        if (!ended && filled < UTT_MAX_PCM) {
+            continue;
+        }
+        if (!sets.upload_ok && strong_ms >= VOICED_NEED_MS) {
+            sets.upload_ok = true;
+        }
+        if (sets.upload_ok && voiced_ms >= VOICED_NEED_MS) {
+            voice_log(s_voice_turn, "MIC",
+                      "closed — voiced=%dms quiet=%dms adaptive=%dms intra_max=%dms wav=%u",
+                      voiced_ms, quiet_ms, eou_timeout_ms(max_pause), max_pause,
+                      (unsigned)(44 + filled));
+            send_utterance(utt, filled, false);
+        } else {
+            voice_log(s_voice_turn, "MIC",
+                      "not a word strong_sets=%d strong=%dms — not sending",
+                      sets.strong_sets, strong_ms);
+            voice_log(s_voice_turn, "MIC", "quiet — session stays open, listen again");
+            ESP_LOGI(TAG, "not a word strong %d ms peak sets %d, still listening",
+                     strong_ms, sets.strong_sets);
+        }
+        listen_reset(&filled, &streak, &strong_ms, &voiced_ms, &quiet_ms, &max_pause,
+                     &intra_n, &ring_pos, &ring_count, &talking, &sets);
+        listen_us = esp_timer_get_time();
     }
 }
 
@@ -2027,9 +2499,39 @@ void nino_server_link_open_voice(void)
 {
     s_goodbye = false;
     s_end_session = false;
+    s_farewell = false;
     s_voice_req++;
     s_want_voice = true;
     ESP_LOGI(TAG, "voice requested");
+}
+
+void nino_voice_on_wake(void)
+{
+    s_voice_turn++;
+    if (s_voice_turn == 0) {
+        s_voice_turn = 1;
+    }
+    voice_log(s_voice_turn, "WAKE", "on-device Ok Nino");
+    voice_log(s_voice_turn, "WAKE", "session start (P4 wake) led=off");
+    nino_server_link_open_voice();
+}
+
+void nino_voice_idle_tick(void)
+{
+    char mac[13];
+    if (s_stored[0] == '\0' || !nino_wifi_sta_ready(mac)) {
+        return;
+    }
+    voice_log(s_voice_turn + 1, "IDLE", "mic=mww waiting Ok Nino on P4 led=off");
+}
+
+void nino_voice_rearm_tick(void)
+{
+    if (!s_rearm_pending) {
+        return;
+    }
+    s_rearm_pending = false;
+    voice_log(s_voice_turn, "REARM", "led=off waiting Ok Nino");
 }
 
 bool nino_server_voice_active(void)
