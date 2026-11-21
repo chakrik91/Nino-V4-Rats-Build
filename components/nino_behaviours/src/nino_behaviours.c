@@ -2,7 +2,9 @@
  * Nino bring-up on HP0. This task owns the I2C bus: the speaker and the
  * sensors are used from here and nowhere else.
  */
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -35,6 +37,11 @@ static const char *TAG = "nino";
 #define NINO_POSE_MAX      24
 #define NINO_DXL_WAIT_MS   20000
 #define NINO_OBSTACLE_CM   15.0f
+#define IMU_FALL_ROLL_DEG  70.0f
+#define IMU_FALL_PITCH_DEG 89.0f
+#define IMU_UPRIGHT_DEG    20.0f
+#define IMU_FALL_CONFIRM   2
+#define IMU_CLEAR_CONFIRM  5
 
 static volatile bool s_ir_blocked;
 
@@ -48,6 +55,75 @@ static void play_local(nino_clip_t clip)
     nino_net_preempt(true);
     nino_speaker_play(clip);
     nino_net_preempt(false);
+}
+
+static bool imu_motion_busy(void)
+{
+    return nino_action_busy() || nino_speaker_busy() || nino_net_audio_active();
+}
+
+static bool imu_fallen(const sirena_sensors_reading_t *sample)
+{
+    /* Tilt from gravity, not the fused pose. Fusion freezes while a pose plays. */
+    return sample->imu_ok &&
+           (fabsf(sample->accel_roll_deg) >= IMU_FALL_ROLL_DEG ||
+            fabsf(sample->accel_pitch_deg) >= IMU_FALL_PITCH_DEG);
+}
+
+static bool imu_upright(const sirena_sensors_reading_t *sample)
+{
+    return sample->imu_ok &&
+           fabsf(sample->accel_roll_deg) <= IMU_UPRIGHT_DEG &&
+           fabsf(sample->accel_pitch_deg) <= IMU_UPRIGHT_DEG;
+}
+
+static void maybe_imu_getup(const sirena_sensors_reading_t *sample, bool speaker_ok)
+{
+    static unsigned s_fall_hits;
+    static unsigned s_clear_hits;
+    static bool s_wait_upright;
+
+    if (sample == NULL || !sample->imu_ok) {
+        return;
+    }
+    if (imu_motion_busy()) {
+        return;
+    }
+    if (s_wait_upright) {
+        if (imu_fallen(sample)) {
+            s_clear_hits = 0;
+            return;
+        }
+        s_clear_hits++;
+        if (s_clear_hits < IMU_CLEAR_CONFIRM) {
+            return;
+        }
+        ESP_LOGI(TAG, "getup settled accel roll %d pitch %d (fused %d %d)",
+                 (int)sample->accel_roll_deg, (int)sample->accel_pitch_deg,
+                 (int)sample->roll_deg, (int)sample->pitch_deg);
+        s_wait_upright = false;
+        s_fall_hits = 0;
+        s_clear_hits = 0;
+        return;
+    }
+    if (!imu_fallen(sample)) {
+        s_fall_hits = 0;
+        return;
+    }
+    s_fall_hits++;
+    if (s_fall_hits < IMU_FALL_CONFIRM) {
+        return;
+    }
+    s_fall_hits = 0;
+    s_clear_hits = 0;
+    s_wait_upright = true;
+    ESP_LOGW(TAG, "fallen accel roll %d pitch %d — oops getup",
+             (int)sample->accel_roll_deg, (int)sample->accel_pitch_deg);
+    if (speaker_ok) {
+        play_local(NINO_CLIP_OOPS_GETUP);
+    }
+    nino_action_play_name("imu forward getup");
+    sirena_sensors_reset_orientation();
 }
 
 #if CONFIG_USB4MIC_ENABLE
@@ -146,13 +222,15 @@ static void log_reading(const sirena_sensors_reading_t *sample)
         if (temp_frac < 0) {
             temp_frac = -temp_frac;
         }
-        ESP_LOGI(TAG, "imu mg %d %d %d  mdps %d %d %d  temp %d.%02d C",
-                 (int)(sample->accel_g[0] * 1000.0f),
-                 (int)(sample->accel_g[1] * 1000.0f),
-                 (int)(sample->accel_g[2] * 1000.0f),
-                 (int)(sample->gyro_dps[0] * 1000.0f),
-                 (int)(sample->gyro_dps[1] * 1000.0f),
-                 (int)(sample->gyro_dps[2] * 1000.0f),
+        ESP_LOGI(TAG,
+                 "imu roll %d.%d deg pitch %d.%d deg yaw %d.%d deg  tilt %d %d deg  gyro %d %d %d dps  temp %d.%02d C",
+                 (int)sample->roll_deg, abs((int)(sample->roll_deg * 10.0f)) % 10,
+                 (int)sample->pitch_deg, abs((int)(sample->pitch_deg * 10.0f)) % 10,
+                 (int)sample->yaw_deg, abs((int)(sample->yaw_deg * 10.0f)) % 10,
+                 (int)sample->accel_roll_deg, (int)sample->accel_pitch_deg,
+                 (int)sample->gyro_dps[0],
+                 (int)sample->gyro_dps[1],
+                 (int)sample->gyro_dps[2],
                  temp_whole, temp_frac);
     } else {
         ESP_LOGI(TAG, "imu absent");
@@ -311,11 +389,23 @@ static void body_task(void *arg)
                 } else {
                     s_ir_blocked = false;
                 }
+                maybe_imu_getup(&sample, speaker_ok);
             }
         }
         if (speaker_ok && !hello_played && nino_wifi_sta_ready(NULL)) {
             hello_played = true;
             play_local(NINO_CLIP_HELLO);
+        }
+        if (!nino_action_busy() && !nino_speaker_busy() && !nino_net_audio_active()) {
+            nino_battery_event_t batt_event = nino_battery_take_event();
+            if (batt_event != NINO_BATT_EVENT_NONE && speaker_ok) {
+                play_local(NINO_CLIP_BATTERY);
+            }
+            if (batt_event == NINO_BATT_EVENT_STAND_SIT) {
+                nino_action_play_name("battery stand sit");
+            } else if (batt_event == NINO_BATT_EVENT_SIT_SLEEP) {
+                nino_action_play_name("sit sleep");
+            }
         }
         if (speaker_ok) {
             nino_speaker_apply();

@@ -13,7 +13,7 @@ All sensors share one I2C bus on ESP32-P4.
 
 | Sensor | I2C address | Chip ID | What it provides |
 | --- | --- | --- | --- |
-| MPU9250 | `0x68` | WHO_AM_I `0x71` (reg `0x75`) | Accelerometer (g), gyroscope (°/s), die temperature (°C) |
+| MPU9250 | `0x68` | WHO_AM_I `0x71` (reg `0x75`) | Accelerometer (g), gyroscope (°/s), roll/pitch from tilt, yaw from gyro Z, die temperature (°C) |
 | QT2120 | `0x1C` | chip ID `0x3E` (reg `0x00`) | Capacitive touch, keys 0–11 |
 | GP2Y0E03 | `0x40` | — | IR distance (cm). Shift factor from register `0x35` |
 

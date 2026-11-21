@@ -152,7 +152,7 @@ motor_id,position
 20,509
 
 frame 7
-delay_ms,500
+delay_ms,1000
 pause_ms,0
 motor_id,position
 1,2047

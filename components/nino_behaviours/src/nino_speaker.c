@@ -34,6 +34,10 @@ extern const uint8_t touch_mp3_start[] asm("_binary_donttouch_mp3_start");
 extern const uint8_t touch_mp3_end[] asm("_binary_donttouch_mp3_end");
 extern const uint8_t obstacle_mp3_start[] asm("_binary_obstacle_mp3_start");
 extern const uint8_t obstacle_mp3_end[] asm("_binary_obstacle_mp3_end");
+extern const uint8_t battery_mp3_start[] asm("_binary_battery_mp3_start");
+extern const uint8_t battery_mp3_end[] asm("_binary_battery_mp3_end");
+extern const uint8_t oops_getup_mp3_start[] asm("_binary_oops_getup_mp3_start");
+extern const uint8_t oops_getup_mp3_end[] asm("_binary_oops_getup_mp3_end");
 
 static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
@@ -442,6 +446,16 @@ esp_err_t nino_speaker_play(nino_clip_t clip)
         start = obstacle_mp3_start;
         end = obstacle_mp3_end;
         name = "obstacle";
+        break;
+    case NINO_CLIP_BATTERY:
+        start = battery_mp3_start;
+        end = battery_mp3_end;
+        name = "battery";
+        break;
+    case NINO_CLIP_OOPS_GETUP:
+        start = oops_getup_mp3_start;
+        end = oops_getup_mp3_end;
+        name = "oops getup";
         break;
     default:
         return ESP_ERR_INVALID_ARG;

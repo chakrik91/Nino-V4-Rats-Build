@@ -6,7 +6,7 @@ On this board, `sensor-integration.md` puts every sensor on one bus: SDA GPIO 7,
 
 | Chip | Address | What it provides |
 | --- | --- | --- |
-| MPU9250 | `0x68` | Acceleration (g), rotation (°/s), die temperature |
+| MPU9250 | `0x68` | Acceleration (g), rotation (°/s), roll/pitch/yaw (deg), die temperature |
 | QT2120 | `0x1C` | Capacitive keys 0–11 |
 | GP2Y0E03 | `0x40` | IR distance (cm). 50 cm and beyond is out of range |
 

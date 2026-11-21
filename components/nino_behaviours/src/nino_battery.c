@@ -4,6 +4,9 @@
  * battery_mv = pin_mv * (22000 + 6600) / 6600
  */
 #include "nino_battery.h"
+#include "nino_actions.h"
+#include "nino_net.h"
+#include "nino_speaker.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +17,7 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -45,10 +48,6 @@ _Static_assert(BATT_ADC_GPIO != 19, "battery ADC GPIO must not steal SDIO CMD");
 #define RAW_MAX 4095
 #define ATTEN12_FS_MV 3300
 #define RAW_UNSTABLE_SPAN 120
-#define LOW_ENTER_CONFIRM 2
-#define LOW_SHUTDOWN_CONFIRM 2
-#define BOOT_UVLO_SAMPLES 3
-#define BOOT_UVLO_GAP_MS 40
 
 #define LOG_TASK_STACK 3072
 #define LOG_TASK_PRIO 4
@@ -56,11 +55,13 @@ _Static_assert(BATT_ADC_GPIO != 19, "battery ADC GPIO must not steal SDIO CMD");
 #define LOG_PERIOD_MIN_MS 200
 #define LOG_PERIOD_MAX_MS 10000
 
-#define LOW_WARN_MV 13700
 #define LOW_CLEAR_MV 14000
-#define LOW_SHUTDOWN_MV 13300
 #define LOW_MIN_VALID_MV 10700
 #define LOW_MAX_VALID_MV 17600
+#define BATT_WARN_ENTER_MV 13333
+#define BATT_STAND_SIT_MV 12500
+#define BATT_SIT_SLEEP_MV 12000
+#define BATT_WARN_PERIOD_US 60000000LL
 #define LOW_POLL_MS 2000
 #define LOW_TASK_STACK 4096
 #define LOW_TASK_PRIO 5
@@ -76,6 +77,10 @@ static volatile bool s_log_run;
 static uint32_t s_log_period_ms = LOG_PERIOD_DEFAULT_MS;
 static TaskHandle_t s_low_task;
 static volatile bool s_low_alert;
+static volatile nino_battery_event_t s_event;
+static bool s_did_stand_sit;
+static bool s_did_sit_sleep;
+static int64_t s_warn_last_us;
 
 static void start_low_monitor(void);
 
@@ -174,38 +179,15 @@ static const char *pack_absent_reason(bool read_ok, const nino_battery_sample_t 
     return NULL;
 }
 
-static void nino_battery_power_down(int32_t battery_mv, const char *why)
+static bool motion_busy(void)
 {
-    ESP_LOGE(TAG, "PACK UVLO %ld mV (%s) — powering down until pack is above 13.3 V",
-             (long)battery_mv, why != NULL ? why : "cutoff");
-    vTaskDelay(pdMS_TO_TICKS(250));
-    esp_deep_sleep_start();
+    return nino_action_busy() || nino_speaker_busy() || nino_net_audio_active();
 }
 
-static void boot_uvlo_block_if_needed(void)
+static void post_event(nino_battery_event_t event)
 {
-    int present = 0;
-    int uvlo = 0;
-    int32_t last_mv = 0;
-    for (int i = 0; i < BOOT_UVLO_SAMPLES; i++) {
-        if (i > 0) {
-            vTaskDelay(pdMS_TO_TICKS(BOOT_UVLO_GAP_MS));
-        }
-        nino_battery_sample_t sample = {0};
-        if (nino_battery_adc_read(&sample) != ESP_OK) {
-            continue;
-        }
-        if (pack_absent_reason(true, &sample) != NULL) {
-            continue;
-        }
-        present++;
-        last_mv = sample.battery_mv;
-        if (sample.battery_mv <= LOW_SHUTDOWN_MV) {
-            uvlo++;
-        }
-    }
-    if (present > 0 && uvlo == present) {
-        nino_battery_power_down(last_mv, "boot");
+    if (s_event == NINO_BATT_EVENT_NONE || event > s_event) {
+        s_event = event;
     }
 }
 
@@ -367,11 +349,10 @@ esp_err_t nino_battery_adc_init(void)
                      (long)sample.battery_mv, (long)sample.adc_mv, (int)sample.raw,
                      (int)sample.raw_span, absent);
         } else {
-            ESP_LOGI(TAG, "pack present vin=%ld mV — warn ≤13.7 V, power-down ≤13.3 V",
+            ESP_LOGI(TAG, "pack present vin=%ld mV — warn ≤13.33 V, sit ≤12.5 V, sleep ≤12.0 V",
                      (long)sample.battery_mv);
         }
     }
-    boot_uvlo_block_if_needed();
     start_low_monitor();
     return ESP_OK;
 }
@@ -384,6 +365,13 @@ bool nino_battery_adc_ready(void)
 bool nino_battery_low_alert_active(void)
 {
     return s_low_alert;
+}
+
+nino_battery_event_t nino_battery_take_event(void)
+{
+    nino_battery_event_t event = s_event;
+    s_event = NINO_BATT_EVENT_NONE;
+    return event;
 }
 
 static void enter_low_battery(int32_t battery_mv)
@@ -425,43 +413,59 @@ static void log_skip_if_changed(const char *reason, const nino_battery_sample_t 
 static void low_battery_task(void *arg)
 {
     (void)arg;
-    int low_streak = 0;
-    int uvlo_streak = 0;
     while (true) {
+        if (motion_busy()) {
+            vTaskDelay(pdMS_TO_TICKS(LOW_POLL_MS));
+            continue;
+        }
+
         nino_battery_sample_t sample = {0};
         const bool ok = nino_battery_adc_read(&sample) == ESP_OK;
         const char *absent = pack_absent_reason(ok, &sample);
         const bool pack_present = absent == NULL;
-        const bool is_uvlo = pack_present && sample.battery_mv <= LOW_SHUTDOWN_MV;
-        const bool is_low = pack_present && sample.battery_mv <= LOW_WARN_MV;
-        const bool recovered = pack_present && sample.battery_mv >= LOW_CLEAR_MV;
-
         log_skip_if_changed(absent, &sample);
 
-        if (is_uvlo) {
-            if (uvlo_streak < LOW_SHUTDOWN_CONFIRM) {
-                uvlo_streak++;
+        if (!pack_present) {
+            if (sample.battery_mv >= LOW_CLEAR_MV) {
+                s_did_stand_sit = false;
+                s_did_sit_sleep = false;
+                s_warn_last_us = 0;
             }
-        } else {
-            uvlo_streak = 0;
-        }
-        if (is_low) {
-            if (low_streak < LOW_ENTER_CONFIRM) {
-                low_streak++;
-            }
-        } else {
-            low_streak = 0;
+            vTaskDelay(pdMS_TO_TICKS(LOW_POLL_MS));
+            continue;
         }
 
-        if (is_uvlo && uvlo_streak >= LOW_SHUTDOWN_CONFIRM) {
-            nino_battery_power_down(sample.battery_mv, "runtime");
-        }
-        if (!s_low_alert && is_low && low_streak >= LOW_ENTER_CONFIRM) {
-            enter_low_battery(sample.battery_mv);
-        } else if (s_low_alert && (recovered || !pack_present)) {
-            exit_low_battery(ok ? sample.battery_mv : 0,
-                             !pack_present ? (absent != NULL ? absent : "pack_removed")
-                                           : "charged");
+        const int32_t mv = sample.battery_mv;
+        if (mv > BATT_WARN_ENTER_MV) {
+            s_did_stand_sit = false;
+            s_did_sit_sleep = false;
+            s_warn_last_us = 0;
+            if (s_low_alert) {
+                exit_low_battery(mv, "charged");
+            }
+        } else if (mv <= BATT_SIT_SLEEP_MV) {
+            if (!s_did_sit_sleep) {
+                s_did_sit_sleep = true;
+                s_did_stand_sit = true;
+                post_event(NINO_BATT_EVENT_SIT_SLEEP);
+                ESP_LOGW(TAG, "pack %ld mV — battery clip then sit sleep", (long)mv);
+            }
+        } else if (mv <= BATT_STAND_SIT_MV) {
+            if (!s_did_stand_sit) {
+                s_did_stand_sit = true;
+                post_event(NINO_BATT_EVENT_STAND_SIT);
+                ESP_LOGW(TAG, "pack %ld mV — battery clip then stand to sit", (long)mv);
+            }
+        } else {
+            int64_t now = esp_timer_get_time();
+            if (s_warn_last_us == 0 || now - s_warn_last_us >= BATT_WARN_PERIOD_US) {
+                s_warn_last_us = now;
+                post_event(NINO_BATT_EVENT_WARN);
+                ESP_LOGW(TAG, "pack %ld mV — battery clip", (long)mv);
+            }
+            if (!s_low_alert) {
+                enter_low_battery(mv);
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(LOW_POLL_MS));
@@ -500,12 +504,12 @@ static void print_sample(const nino_battery_sample_t *s)
     const char *absent = pack_absent_reason(true, s);
     if (absent != NULL) {
         printf("No pack (reason=%s) — low-battery check skipped.\n", absent);
-    } else if (s->battery_mv <= LOW_SHUTDOWN_MV) {
-        printf("Pack is at or below 13.3 V — device will power down until the pack is above 13.3 V.\n");
-    } else if (s_low_alert) {
-        printf("LOW BATTERY warning active. Clears above 14.0 V.\n");
-    } else if (s->battery_mv <= LOW_WARN_MV) {
-        printf("Pack is at or below 13.7 V — low-battery warning should start within a few seconds.\n");
+    } else if (s->battery_mv <= BATT_SIT_SLEEP_MV) {
+        printf("Pack is at or below 12.0 V — sit sleep after the battery clip.\n");
+    } else if (s->battery_mv <= BATT_STAND_SIT_MV) {
+        printf("Pack is at or below 12.5 V — stand to sit after the battery clip.\n");
+    } else if (s->battery_mv <= BATT_WARN_ENTER_MV) {
+        printf("Pack is at or below 13.33 V — battery clip every 1 min until 12.5 V.\n");
     }
 }
 

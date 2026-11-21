@@ -12,6 +12,8 @@ typedef enum {
     NINO_CLIP_HELLO,
     NINO_CLIP_DONT_TOUCH,
     NINO_CLIP_OBSTACLE,
+    NINO_CLIP_BATTERY,
+    NINO_CLIP_OOPS_GETUP,
 } nino_clip_t;
 
 esp_err_t nino_speaker_init(i2c_master_bus_handle_t bus);

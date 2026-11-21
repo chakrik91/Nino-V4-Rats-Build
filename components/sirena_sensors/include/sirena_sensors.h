@@ -20,6 +20,11 @@ typedef struct {
     bool imu_ok;
     float accel_g[3];
     float gyro_dps[3];
+    float roll_deg;
+    float pitch_deg;
+    float yaw_deg;
+    float accel_roll_deg;
+    float accel_pitch_deg;
     float temp_c;
 
     bool touch_ok;
@@ -39,3 +44,9 @@ i2c_master_bus_handle_t sirena_sensors_bus(void);
 esp_err_t sirena_sensors_probe(void);
 
 esp_err_t sirena_sensors_read(sirena_sensors_reading_t *out);
+
+/* Last sample from the I2C owner task. Safe to call from the console. */
+bool sirena_sensors_last(sirena_sensors_reading_t *out);
+void sirena_sensors_print(void);
+void sirena_sensors_reset_orientation(void);
+int sirena_sensors_handle_line(const char *line);

@@ -1,6 +1,6 @@
 # Nino: humanoid biped firmware
 
-Nino V4 on the ESP32-P4. Firmware **0.8.29** (21 November 2026). The board boots, joins a saved Wi-Fi network, plays speech and gestures, and talks to the voice server. RL walking is still later; `walk front` is the scripted gait.
+Nino V4 on the ESP32-P4. Firmware **0.8.33** (21 November 2026). The board boots, joins a saved Wi-Fi network, plays speech and gestures, and talks to the voice server. RL walking is still later; `walk front` is the scripted gait.
 
 ## What this image does
 
@@ -33,10 +33,15 @@ batt
 adc
 adc log
 adc stop
+imu
+imu log
+imu stop
 speaker volume <0-100>
 ```
 
-`batt` and `adc` sample GPIO 20 (ADC1 channel 4, 12 dB) for one 16.8 V 4S pack. The divider is pack → 22 kΩ → GPIO 20 → 3.3 kΩ → 3.3 kΩ → ground, so pack = pin × (22k + 6.6k) / 6.6k. Sixteen samples are averaged; a raw spread of 120 or more is treated as a floating pin. Remaining percent is 16.8 V = 100%, 15.2 V = 80%, 13.87 V = 25%, 13.33 V = 10%, 12.0 V = 0%. Boot and a 2 s monitor warn at ≤13.7 V and deep-sleep at ≤13.3 V (twice). A reading near 0 V, jumpy, or outside 10.7–17.6 V is “no pack”. `adc log` repeats the reading every second. The control socket answers `battery` with `battery_status`.
+`batt` and `adc` sample GPIO 20 (ADC1 channel 4, 12 dB) for one 16.8 V 4S pack. The divider is pack → 22 kΩ → GPIO 20 → 3.3 kΩ → 3.3 kΩ → ground, so pack = pin × (22k + 6.6k) / 6.6k. Sixteen samples are averaged; a raw spread of 120 or more is treated as a floating pin. Remaining percent is 16.8 V = 100%, 15.2 V = 80%, 13.87 V = 25%, 13.33 V = 10%, 12.0 V = 0%. From 13.33 V down to 12.5 V the monitor plays `battery.mp3` every 1 min. At 12.5 V it plays that clip then `poses/stand_to_sit.txt`. At 12.0 V and below it plays the clip then `txt/v3 sit sleep.txt`. ADC and those clips are skipped while a pose, walk, or speaker clip is running. A reading near 0 V, jumpy, or outside 10.7–17.6 V is “no pack”. `adc log` repeats the reading every second. The control socket answers `battery` with `battery_status`.
+
+`imu` prints the last MPU9250 sample as roll, pitch, and yaw in degrees (tilt from the accelerometer, yaw from gyro Z). `imu log` / `imu stop` repeat that line every second. Yaw drifts; there is no magnetometer fusion yet. If accelerometer |roll| ≥ 70° or |pitch| ≥ 89°, the body plays `oops_getup.mp3` then `poses/forward_getup.txt` once. It does not start again while a pose plays, and it does not retry until gravity tilt is below those limits for several samples (the fused pose is ignored for this, because it freezes during the getup).
 
 `voice connect` takes a bare IPv4 address, not quotes. `wifi connect` accepts quotes so the SSID and password can contain spaces. Action names: `arm ripple`, `arm snake`, `both arms wave`, `bow`, `clap`, `clap_sim`, `conduct`, `flex`, `flying kiss`, `forward getup`, `genact 3`, `hands on hips`, `intentional fall`, `look around`, `neutral`, `sit sleep`, `squat`, `stand to sit`, `think`, `walk front`. `stop` ends `walk front` and returns to neutral. `Ok Nino` or `voice start` opens a conversation.
 

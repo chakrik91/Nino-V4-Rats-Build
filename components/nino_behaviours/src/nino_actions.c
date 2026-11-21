@@ -27,6 +27,7 @@
 #include "nino_net.h"
 #include "nino_speaker.h"
 #include "sirena_dxl.h"
+#include "sirena_sensors.h"
 
 extern const uint8_t nino_bow_start[] asm("_binary_v3_bow_txt_start");
 extern const uint8_t nino_bow_end[] asm("_binary_v3_bow_txt_end");
@@ -68,6 +69,10 @@ extern const uint8_t nino_snake_start[] asm("_binary_arm_snake_txt_start");
 extern const uint8_t nino_snake_end[] asm("_binary_arm_snake_txt_end");
 extern const uint8_t nino_think_start[] asm("_binary_think_txt_start");
 extern const uint8_t nino_think_end[] asm("_binary_think_txt_end");
+extern const uint8_t nino_pose_sit_start[] asm("_binary_stand_to_sit_txt_start");
+extern const uint8_t nino_pose_sit_end[] asm("_binary_stand_to_sit_txt_end");
+extern const uint8_t nino_pose_getup_start[] asm("_binary_forward_getup_txt_start");
+extern const uint8_t nino_pose_getup_end[] asm("_binary_forward_getup_txt_end");
 
 static const char *TAG = "nino";
 
@@ -125,6 +130,8 @@ static const nino_action_t s_actions[] = {
     {"squat", nino_squat_start, nino_squat_end, 0},
     {"stand to sit", nino_sit_start, nino_sit_end, 0},
     {"think", nino_think_start, nino_think_end, 0},
+    {"battery stand sit", nino_pose_sit_start, nino_pose_sit_end, 0},
+    {"imu forward getup", nino_pose_getup_start, nino_pose_getup_end, 0},
 };
 
 static nino_frame_t s_frames[NINO_FRAME_MAX];
@@ -134,6 +141,8 @@ static size_t s_walk_count;
 static char s_walk_text[512];
 static bool s_accept_stop;
 static bool s_stop;
+static volatile bool s_action_busy;
+static volatile bool s_walk_active;
 static char s_typed[16];
 static size_t s_typed_len;
 
@@ -436,10 +445,12 @@ static void restore_neutral_speed(void)
 
 static void play_action(const nino_action_t *action)
 {
+    s_action_busy = true;
     s_accept_stop = false;
     int frames = parse_action(action->start, action->end);
     if (frames <= 0) {
         ESP_LOGW(TAG, "%s has no frames", action->name);
+        s_action_busy = false;
         return;
     }
 
@@ -448,11 +459,13 @@ static void play_action(const nino_action_t *action)
     esp_err_t err = sirena_dxl_read_positions(read_pose, NINO_JOINTS, NINO_MOVE_WAIT);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "%s could not read the pose: %s", action->name, esp_err_to_name(err));
+        s_action_busy = false;
         return;
     }
     err = sirena_dxl_set_speed(read_pose, NINO_JOINTS, 0, NINO_MOVE_WAIT);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "%s could not set speed: %s", action->name, esp_err_to_name(err));
+        s_action_busy = false;
         return;
     }
 
@@ -467,6 +480,7 @@ static void play_action(const nino_action_t *action)
         if (frame->count == 0) {
             ESP_LOGW(TAG, "%s frame %d has no positions", action->name, i + 1);
             restore_neutral_speed();
+            s_action_busy = false;
             return;
         }
         uint16_t target[NINO_JOINTS];
@@ -488,6 +502,7 @@ static void play_action(const nino_action_t *action)
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "%s frame %d failed: %s", action->name, i + 1, esp_err_to_name(err));
             restore_neutral_speed();
+            s_action_busy = false;
             return;
         }
         memcpy(pose, target, sizeof(pose));
@@ -497,6 +512,29 @@ static void play_action(const nino_action_t *action)
     }
     restore_neutral_speed();
     ESP_LOGI(TAG, "%s done", action->name);
+    s_action_busy = false;
+}
+
+bool nino_action_busy(void)
+{
+    return s_action_busy || s_walk_active;
+}
+
+esp_err_t nino_action_play_name(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (nino_action_busy()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
+        if (same_text(name, s_actions[i].name)) {
+            play_action(&s_actions[i]);
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
 }
 
 static const uint8_t s_walk_wrap[] = {
@@ -641,8 +679,6 @@ static void ease_home(const uint16_t *from, const uint16_t *neutral)
 /* txt/front.txt: each line is one SYNC WRITE of all 20 servos. The 17-number
    wrapper is checked and not sent. Line 1 is reached by a 2 s ease. Later
    lines go out every 10 ms, and the 60 lines repeat every 0.6 s. */
-static volatile bool s_walk_active;
-
 bool nino_walk_active(void)
 {
     return s_walk_active;
@@ -1228,7 +1264,7 @@ static void cli_task(void *arg)
                 show_prompt();
                 continue;
             }
-            if (nino_battery_handle_line(line)) {
+            if (nino_battery_handle_line(line) || sirena_sensors_handle_line(line)) {
                 show_prompt();
                 continue;
             }

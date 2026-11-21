@@ -14,6 +14,8 @@ idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/ni
                            "${NINO_CLIPS}/hello_therev3.mp3"
                            "${NINO_CLIPS}/donttouch.mp3"
                            "${NINO_CLIPS}/obstacle.mp3"
+                           "${NINO_CLIPS}/battery.mp3"
+                           "${NINO_CLIPS}/oops_getup.mp3"
                            "${NINO_POSES}/v3 bow.txt"
                            "${NINO_POSES}/v3 clap.txt"
                            "${NINO_POSES}/clap.txt"
@@ -34,6 +36,8 @@ idf_component_register(SRCS "src/nino_behaviours.c" "src/nino_speaker.c" "src/ni
                            "${NINO_GESTURES}/flex.txt"
                            "${NINO_GESTURES}/flying_kiss.txt"
                            "${NINO_GESTURES}/squat.txt"
+                           "${NINO_GESTURES}/stand_to_sit.txt"
+                           "${NINO_GESTURES}/forward_getup.txt"
                        WHOLE_ARCHIVE)
 
 set(NINO_WAKE_MODEL "${CMAKE_SOURCE_DIR}/main/wake_word/ok_nino_large_v7_fp16.tflite")

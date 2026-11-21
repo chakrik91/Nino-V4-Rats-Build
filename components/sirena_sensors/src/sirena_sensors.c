@@ -1,9 +1,13 @@
 #include "sirena_sensors.h"
 
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -42,6 +46,14 @@ static const char *TAG = "sensors";
 /* ±2 g → 16384 LSB/g, ±250 °/s → 131 LSB per °/s. MPU-9250 temperature formula. */
 #define ACCEL_LSB_PER_G   16384.0f
 #define GYRO_LSB_PER_DPS  131.0f
+#define DEG_PER_RAD       57.2957795f
+#define ORIENT_ACCEL_W    0.15f
+#define ORIENT_RESEED_S   0.5f
+#define IMU_LOG_STACK     3072
+#define IMU_LOG_PRIO      4
+#define IMU_LOG_DEFAULT_MS 1000
+#define IMU_LOG_MIN_MS    200
+#define IMU_LOG_MAX_MS    10000
 
 typedef struct {
     uint8_t addr;
@@ -67,6 +79,13 @@ static uint32_t s_scl_hz;
 static bool s_mpu_ok;
 static bool s_touch_ok;
 static bool s_ir_ok;
+static sirena_sensors_reading_t s_last;
+static bool s_last_valid;
+static bool s_orient_seeded;
+static int64_t s_orient_us;
+static TaskHandle_t s_imu_log_task;
+static volatile bool s_imu_log_run;
+static uint32_t s_imu_log_period_ms = IMU_LOG_DEFAULT_MS;
 
 static esp_err_t add_device(uint8_t addr, i2c_master_dev_handle_t *out)
 {
@@ -256,6 +275,97 @@ esp_err_t sirena_sensors_probe(void)
     return ESP_OK;
 }
 
+static float wrap_deg(float deg)
+{
+    while (deg > 180.0f) {
+        deg -= 360.0f;
+    }
+    while (deg < -180.0f) {
+        deg += 360.0f;
+    }
+    return deg;
+}
+
+static void update_orientation(sirena_sensors_reading_t *out)
+{
+    float ax = out->accel_g[0];
+    float ay = out->accel_g[1];
+    float az = out->accel_g[2];
+    float accel_roll = atan2f(ay, az) * DEG_PER_RAD;
+    float accel_pitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * DEG_PER_RAD;
+    int64_t now = esp_timer_get_time();
+
+    out->accel_roll_deg = accel_roll;
+    out->accel_pitch_deg = accel_pitch;
+
+    if (!s_orient_seeded) {
+        out->roll_deg = accel_roll;
+        out->pitch_deg = accel_pitch;
+        out->yaw_deg = 0.0f;
+        s_orient_seeded = true;
+        s_orient_us = now;
+        return;
+    }
+
+    float dt = (float)(now - s_orient_us) / 1000000.0f;
+    s_orient_us = now;
+    /* A long gap (pose, clip) leaves the filter on the last fallen pose. Reseed. */
+    if (dt <= 0.0f || dt > ORIENT_RESEED_S) {
+        out->roll_deg = accel_roll;
+        out->pitch_deg = accel_pitch;
+        out->yaw_deg = s_last.yaw_deg;
+        return;
+    }
+
+    float gyro_roll = s_last.roll_deg + out->gyro_dps[0] * dt;
+    float gyro_pitch = s_last.pitch_deg + out->gyro_dps[1] * dt;
+    out->roll_deg = (1.0f - ORIENT_ACCEL_W) * gyro_roll + ORIENT_ACCEL_W * accel_roll;
+    out->pitch_deg = (1.0f - ORIENT_ACCEL_W) * gyro_pitch + ORIENT_ACCEL_W * accel_pitch;
+    out->yaw_deg = wrap_deg(s_last.yaw_deg + out->gyro_dps[2] * dt);
+}
+
+void sirena_sensors_reset_orientation(void)
+{
+    s_orient_seeded = false;
+}
+
+static void print_deg(float deg)
+{
+    int tenths = (int)lrintf(deg * 10.0f);
+    if (tenths < 0) {
+        putchar('-');
+        tenths = -tenths;
+    }
+    printf("%d.%d", tenths / 10, tenths % 10);
+}
+
+static void print_imu(const sirena_sensors_reading_t *s)
+{
+    if (s == NULL || !s->imu_ok) {
+        printf("IMU absent\n");
+        return;
+    }
+    printf("IMU  roll=");
+    print_deg(s->roll_deg);
+    printf(" deg  pitch=");
+    print_deg(s->pitch_deg);
+    printf(" deg  yaw=");
+    print_deg(s->yaw_deg);
+    printf(" deg  gyro=");
+    print_deg(s->gyro_dps[0]);
+    printf(" ");
+    print_deg(s->gyro_dps[1]);
+    printf(" ");
+    print_deg(s->gyro_dps[2]);
+    printf(" deg/s  accel=");
+    print_deg(s->accel_g[0]);
+    printf(" ");
+    print_deg(s->accel_g[1]);
+    printf(" ");
+    print_deg(s->accel_g[2]);
+    printf(" g\n");
+}
+
 esp_err_t sirena_sensors_read(sirena_sensors_reading_t *out)
 {
     ESP_RETURN_ON_FALSE(out != NULL, ESP_ERR_INVALID_ARG, TAG, "no output");
@@ -273,6 +383,7 @@ esp_err_t sirena_sensors_read(sirena_sensors_reading_t *out)
             out->gyro_dps[0] = be_i16(&raw[8]) / GYRO_LSB_PER_DPS;
             out->gyro_dps[1] = be_i16(&raw[10]) / GYRO_LSB_PER_DPS;
             out->gyro_dps[2] = be_i16(&raw[12]) / GYRO_LSB_PER_DPS;
+            update_orientation(out);
         }
     }
 
@@ -298,5 +409,123 @@ esp_err_t sirena_sensors_read(sirena_sensors_reading_t *out)
             out->ir_in_range = cm > 0.0f && cm < GP2Y_OUT_OF_RANGE_CM;
         }
     }
+    if (out->imu_ok) {
+        s_last.imu_ok = true;
+        memcpy(s_last.accel_g, out->accel_g, sizeof(s_last.accel_g));
+        memcpy(s_last.gyro_dps, out->gyro_dps, sizeof(s_last.gyro_dps));
+        s_last.roll_deg = out->roll_deg;
+        s_last.pitch_deg = out->pitch_deg;
+        s_last.yaw_deg = out->yaw_deg;
+        s_last.accel_roll_deg = out->accel_roll_deg;
+        s_last.accel_pitch_deg = out->accel_pitch_deg;
+        s_last.temp_c = out->temp_c;
+    }
+    s_last.touch_ok = out->touch_ok;
+    s_last.touch_keys = out->touch_keys;
+    s_last.ir_ok = out->ir_ok;
+    s_last.ir_in_range = out->ir_in_range;
+    s_last.distance_cm = out->distance_cm;
+    s_last_valid = true;
     return ESP_OK;
+}
+
+bool sirena_sensors_last(sirena_sensors_reading_t *out)
+{
+    if (out == NULL || !s_last_valid) {
+        return false;
+    }
+    *out = s_last;
+    return true;
+}
+
+void sirena_sensors_print(void)
+{
+    if (!s_last_valid) {
+        printf("IMU not sampled yet. Wait for the body task.\n");
+        return;
+    }
+    print_imu(&s_last);
+}
+
+static void imu_log_task(void *arg)
+{
+    (void)arg;
+    while (s_imu_log_run) {
+        sirena_sensors_print();
+        vTaskDelay(pdMS_TO_TICKS(s_imu_log_period_ms));
+    }
+    s_imu_log_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void start_imu_log(uint32_t period_ms)
+{
+    if (period_ms < IMU_LOG_MIN_MS) {
+        period_ms = IMU_LOG_MIN_MS;
+    }
+    if (period_ms > IMU_LOG_MAX_MS) {
+        period_ms = IMU_LOG_MAX_MS;
+    }
+    s_imu_log_period_ms = period_ms;
+    if (s_imu_log_task != NULL) {
+        printf("IMU log already running every %u ms. Type 'imu stop' to halt.\n",
+               (unsigned)s_imu_log_period_ms);
+        return;
+    }
+    s_imu_log_run = true;
+    if (xTaskCreatePinnedToCore(imu_log_task, "imu_log", IMU_LOG_STACK, NULL,
+                                IMU_LOG_PRIO, &s_imu_log_task, 0) != pdPASS) {
+        s_imu_log_run = false;
+        s_imu_log_task = NULL;
+        printf("Failed to start IMU log task\n");
+        return;
+    }
+    printf("IMU log every %u ms. Type 'imu stop' to halt.\n", (unsigned)s_imu_log_period_ms);
+}
+
+static void stop_imu_log(void)
+{
+    if (s_imu_log_task == NULL) {
+        printf("IMU log is not running\n");
+        return;
+    }
+    s_imu_log_run = false;
+    printf("IMU log stopping...\n");
+}
+
+int sirena_sensors_handle_line(const char *line)
+{
+    if (line == NULL) {
+        return 0;
+    }
+    if (strcmp(line, "imu") == 0) {
+        sirena_sensors_print();
+        return 1;
+    }
+    if (strncmp(line, "imu ", 4) != 0) {
+        return 0;
+    }
+    const char *rest = line + 4;
+    while (*rest == ' ' || *rest == '\t') {
+        rest++;
+    }
+    if (strcmp(rest, "stop") == 0) {
+        stop_imu_log();
+        return 1;
+    }
+    if (strcmp(rest, "log") == 0 || strcmp(rest, "on") == 0) {
+        start_imu_log(IMU_LOG_DEFAULT_MS);
+        return 1;
+    }
+    if (strncmp(rest, "log ", 4) == 0) {
+        int ms = atoi(rest + 4);
+        if (ms <= 0) {
+            printf("Usage: imu log [ms]\n");
+            return 1;
+        }
+        start_imu_log((uint32_t)ms);
+        return 1;
+    }
+    printf("Usage: imu | imu log [ms] | imu stop\n");
+    return 1;
 }
