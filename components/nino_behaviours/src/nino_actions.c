@@ -6,6 +6,7 @@
  */
 #include <ctype.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #endif
 
 #include "nino_actions.h"
+#include "nino_battery.h"
 #include "nino_net.h"
 #include "nino_speaker.h"
 #include "sirena_dxl.h"
@@ -73,7 +75,7 @@ static const char *TAG = "nino";
 #define NINO_FRAME_MAX   64
 #define NINO_JOINTS      20
 #define NINO_MOVE_WAIT   3000
-#define NINO_CLAP_SPEED  100
+#define NINO_CLAP_SPEED  180
 #define NINO_GOAL_MS     10
 #define NINO_START_EASE_MS 2000
 #define NINO_MIN_MOVE_MS 50
@@ -86,8 +88,8 @@ static const char *TAG = "nino";
 /* txt/front.txt holds the chest behind the soles: with no shift the robot
    sits back. 43 ticks fell forward, and 20 still did. 18 is a step under
    that. The ankles move by the same amount so the soles are not tipped. */
-#define NINO_WALK_HIP_FORWARD    25
-#define NINO_WALK_ANKLE_FORWARD  12
+#define NINO_WALK_HIP_FORWARD    30
+#define NINO_WALK_ANKLE_FORWARD  30
 
 typedef struct {
     const char *name;
@@ -184,6 +186,7 @@ static void list_actions(void)
     ESP_LOGI(TAG, "voice connect <IPv4> [port] saves the local server; voice mode local uses it");
     ESP_LOGI(TAG, "wifi connect \"ssid\" [\"password\"] | wifi mode <ap|sta|both> | wifi disconnect | wifi status | wifi setup");
     ESP_LOGI(TAG, "device id prints the Wi-Fi MAC; Ok Nino or voice start opens a conversation");
+    ESP_LOGI(TAG, "batt | adc | adc log [ms] | adc stop  GPIO 20 pack voltage");
 }
 
 static int parse_action(const uint8_t *start, const uint8_t *end)
@@ -1222,6 +1225,10 @@ static void cli_task(void *arg)
                 } else if (nino_speaker_set_volume(volume) == ESP_OK) {
                     ESP_LOGI(TAG, "speaker volume %d", volume);
                 }
+                show_prompt();
+                continue;
+            }
+            if (nino_battery_handle_line(line)) {
                 show_prompt();
                 continue;
             }

@@ -8,8 +8,20 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
+
+typedef struct {
+    int16_t raw;
+    int16_t raw_span;
+    int32_t adc_mv;
+    int32_t battery_mv;
+    uint8_t percent;
+} nino_battery_sample_t;
+
+/* Pack voltage on GPIO 20. Implemented in nino_behaviours. */
+esp_err_t nino_battery_adc_read(nino_battery_sample_t *out);
 
 typedef struct {
     esp_err_t (*set_volume)(int volume);

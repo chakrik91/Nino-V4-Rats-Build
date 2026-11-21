@@ -11,6 +11,8 @@
 
 #include "cam_stream.h"
 #include "nino_actions.h"
+#include "nino_battery.h"
+#include "nino_eye.h"
 #include "nino_net.h"
 #include "nino_speaker.h"
 #include "nino_wake.h"
@@ -248,6 +250,9 @@ static void body_task(void *arg)
         }
     }
     start_network(speaker_ok);
+    if (nino_battery_adc_init() != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC on GPIO 20 did not start");
+    }
     if (speaker_ok) {
         play_local(NINO_CLIP_BOOT);
     }
@@ -322,6 +327,9 @@ static void body_task(void *arg)
 
 esp_err_t sirena_robot_start(void)
 {
+    if (nino_eye_start() != ESP_OK) {
+        ESP_LOGW(TAG, "OLED eye did not start");
+    }
     BaseType_t ok = xTaskCreatePinnedToCore(body_task, "nino_body", NINO_TASK_STACK,
                                              NULL, 5, NULL, 0);
     if (ok != pdPASS) {

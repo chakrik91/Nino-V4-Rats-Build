@@ -973,7 +973,18 @@ static void service_device_io(void)
         }
     }
     if (s_last_hb_us != 0 && now - s_last_hb_us >= HEARTBEAT_US) {
-        if (dev_send_text("{\"type\":\"heartbeat\"}") > 0) {
+        nino_battery_sample_t sample = {0};
+        bool batt_ok = nino_battery_adc_read(&sample) == ESP_OK;
+        char hb[192];
+        int n = snprintf(hb, sizeof hb,
+                         "{\"type\":\"heartbeat\",\"battery_status\":{\"ok\":%s,\"percent\":%u,"
+                         "\"battery_mv\":%ld,\"mv\":%ld,\"raw\":%d}}",
+                         batt_ok ? "true" : "false",
+                         batt_ok ? (unsigned)sample.percent : 0,
+                         batt_ok ? (long)sample.battery_mv : 0,
+                         batt_ok ? (long)sample.battery_mv : 0,
+                         batt_ok ? (int)sample.raw : 0);
+        if (n > 0 && n < (int)sizeof hb && dev_send_text(hb) > 0) {
             s_last_hb_us = now;
         }
     }
@@ -985,7 +996,18 @@ static void service_device_io(void)
         }
     }
     if (s_battery_req) {
-        if (dev_send_text("{\"type\":\"battery_status\",\"ok\":false}") > 0) {
+        nino_battery_sample_t sample = {0};
+        bool ok = nino_battery_adc_read(&sample) == ESP_OK;
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "{\"type\":\"battery_status\",\"ok\":%s,\"percent\":%u,"
+                 "\"battery_mv\":%ld,\"mv\":%ld,\"raw\":%d}",
+                 ok ? "true" : "false",
+                 ok ? (unsigned)sample.percent : 0,
+                 ok ? (long)sample.battery_mv : 0,
+                 ok ? (long)sample.battery_mv : 0,
+                 ok ? (int)sample.raw : 0);
+        if (dev_send_text(msg) > 0) {
             s_battery_req = false;
         }
     }

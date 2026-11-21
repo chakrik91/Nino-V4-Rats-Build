@@ -1,6 +1,6 @@
 # Nino: humanoid biped firmware
 
-Nino V4 on the ESP32-P4. Firmware **0.8.20** (20 November 2026). The board boots, joins a saved Wi-Fi network, plays speech and gestures, and talks to the voice server. RL walking is still later; `walk front` is the scripted gait.
+Nino V4 on the ESP32-P4. Firmware **0.8.29** (21 November 2026). The board boots, joins a saved Wi-Fi network, plays speech and gestures, and talks to the voice server. RL walking is still later; `walk front` is the scripted gait.
 
 ## What this image does
 
@@ -13,6 +13,8 @@ Wake is "Ok Nino" on the codec microphone. The spoken query is the USB 4-mic (Se
 Voice uses two plain `ws://` sockets on port 8000. Speech goes to `/voice-query`. Camera JPEG, playback, and other commands go to `/ws/device`, and JPEG is sent only while a voice session is open. A fresh board is remote and opens `ws://106.51.70.71:8000/voice-query` from `CONFIG_NINO_REMOTE_HOST` without `voice connect`. `voice connect` stores a local URL and leaves it unused until `voice mode local`. Erasing the flash returns the board to remote. LAN discovery (UDP 1900) writes the local URL only in local mode.
 
 The serial console plays named poses. The pose buffer holds 64 frames, which covers `arm snake` (51) and `arm ripple` (35).
+
+An ST7735 SPI TFT (128×160) shows the idle blink at boot. Wiring: VCC 3.3 V, GND GND, CS GPIO 26, RESET GPIO 4, A0 GPIO 21, SDA GPIO 22, SCK GPIO 23, LED GPIO 5 (held high; 3.3 V also works). GPIO 20 stays the battery ADC.
 
 ## Serial console
 
@@ -27,8 +29,14 @@ voice connect <IPv4> [port]
 voice mode local|remote
 voice start
 device id
+batt
+adc
+adc log
+adc stop
 speaker volume <0-100>
 ```
+
+`batt` and `adc` sample GPIO 20 (ADC1 channel 4, 12 dB) for one 16.8 V 4S pack. The divider is pack → 22 kΩ → GPIO 20 → 3.3 kΩ → 3.3 kΩ → ground, so pack = pin × (22k + 6.6k) / 6.6k. Sixteen samples are averaged; a raw spread of 120 or more is treated as a floating pin. Remaining percent is 16.8 V = 100%, 15.2 V = 80%, 13.87 V = 25%, 13.33 V = 10%, 12.0 V = 0%. Boot and a 2 s monitor warn at ≤13.7 V and deep-sleep at ≤13.3 V (twice). A reading near 0 V, jumpy, or outside 10.7–17.6 V is “no pack”. `adc log` repeats the reading every second. The control socket answers `battery` with `battery_status`.
 
 `voice connect` takes a bare IPv4 address, not quotes. `wifi connect` accepts quotes so the SSID and password can contain spaces. Action names: `arm ripple`, `arm snake`, `both arms wave`, `bow`, `clap`, `clap_sim`, `conduct`, `flex`, `flying kiss`, `forward getup`, `genact 3`, `hands on hips`, `intentional fall`, `look around`, `neutral`, `sit sleep`, `squat`, `stand to sit`, `think`, `walk front`. `stop` ends `walk front` and returns to neutral. `Ok Nino` or `voice start` opens a conversation.
 
