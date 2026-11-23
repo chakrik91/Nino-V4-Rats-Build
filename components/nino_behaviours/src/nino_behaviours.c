@@ -44,6 +44,9 @@ static const char *TAG = "nino";
 #define IMU_CLEAR_CONFIRM  5
 
 static volatile bool s_ir_blocked;
+static unsigned s_fall_hits;
+static unsigned s_clear_hits;
+static bool s_wait_upright;
 
 bool nino_ir_blocked(void)
 {
@@ -77,12 +80,23 @@ static bool imu_upright(const sirena_sensors_reading_t *sample)
            fabsf(sample->accel_pitch_deg) <= IMU_UPRIGHT_DEG;
 }
 
+static void begin_getup(const sirena_sensors_reading_t *sample, bool speaker_ok)
+{
+    s_fall_hits = 0;
+    s_clear_hits = 0;
+    s_wait_upright = true;
+    ESP_LOGW(TAG, "fallen accel roll %d pitch %d gyro %d %d %d dps — forward getup",
+             (int)sample->accel_roll_deg, (int)sample->accel_pitch_deg,
+             (int)sample->gyro_dps[0], (int)sample->gyro_dps[1], (int)sample->gyro_dps[2]);
+    if (speaker_ok) {
+        play_local(NINO_CLIP_OOPS_GETUP);
+    }
+    nino_action_play_name("forward getup");
+    sirena_sensors_reset_orientation();
+}
+
 static void maybe_imu_getup(const sirena_sensors_reading_t *sample, bool speaker_ok)
 {
-    static unsigned s_fall_hits;
-    static unsigned s_clear_hits;
-    static bool s_wait_upright;
-
     if (sample == NULL || !sample->imu_ok) {
         return;
     }
@@ -114,16 +128,29 @@ static void maybe_imu_getup(const sirena_sensors_reading_t *sample, bool speaker
     if (s_fall_hits < IMU_FALL_CONFIRM) {
         return;
     }
-    s_fall_hits = 0;
-    s_clear_hits = 0;
-    s_wait_upright = true;
-    ESP_LOGW(TAG, "fallen accel roll %d pitch %d — oops getup",
-             (int)sample->accel_roll_deg, (int)sample->accel_pitch_deg);
-    if (speaker_ok) {
-        play_local(NINO_CLIP_OOPS_GETUP);
+    begin_getup(sample, speaker_ok);
+}
+
+/* Hello has finished. One tilt reading, the same fallen test as the loop. */
+static void check_fallen_after_hello(bool speaker_ok)
+{
+    sirena_sensors_reading_t sample;
+    if (sirena_sensors_bus() == NULL || sirena_sensors_read(&sample) != ESP_OK || !sample.imu_ok) {
+        ESP_LOGW(TAG, "tilt after hello was not read");
+        return;
     }
-    nino_action_play_name("imu forward getup");
-    sirena_sensors_reset_orientation();
+    ESP_LOGI(TAG, "after hello accel roll %d pitch %d gyro %d %d %d dps",
+             (int)sample.accel_roll_deg, (int)sample.accel_pitch_deg,
+             (int)sample.gyro_dps[0], (int)sample.gyro_dps[1], (int)sample.gyro_dps[2]);
+    if (!imu_fallen(&sample)) {
+        ESP_LOGI(TAG, "after hello the robot is upright");
+        return;
+    }
+    if (nino_action_busy()) {
+        ESP_LOGW(TAG, "after hello the robot is fallen, but an action is already running");
+        return;
+    }
+    begin_getup(&sample, speaker_ok);
 }
 
 #if CONFIG_USB4MIC_ENABLE
@@ -395,6 +422,7 @@ static void body_task(void *arg)
         if (speaker_ok && !hello_played && nino_wifi_sta_ready(NULL)) {
             hello_played = true;
             play_local(NINO_CLIP_HELLO);
+            check_fallen_after_hello(speaker_ok);
         }
         if (!nino_action_busy() && !nino_speaker_busy() && !nino_net_audio_active()) {
             nino_battery_event_t batt_event = nino_battery_take_event();

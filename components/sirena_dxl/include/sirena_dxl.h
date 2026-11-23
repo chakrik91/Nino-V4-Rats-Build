@@ -49,3 +49,7 @@ esp_err_t sirena_dxl_sync_move(const sirena_dxl_goal_t *goals, size_t count, uin
 
 /* Read present position into each goal. The id fields select the servos. */
 esp_err_t sirena_dxl_read_positions(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms);
+
+/* Present temperature, degrees C, into each goal's position. 0xFFFF means no reply.
+ * Address 43 on both the MX-28 and the AX-18. A missed servo does not fail the call. */
+esp_err_t sirena_dxl_read_temperatures(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms);

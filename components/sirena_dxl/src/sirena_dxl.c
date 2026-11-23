@@ -78,6 +78,7 @@
 #define DXL_GOAL_POSITION_ADDR  30
 #define DXL_MOVING_SPEED_ADDR   32
 #define DXL_PRESENT_POSITION_ADDR 36
+#define DXL_PRESENT_TEMPERATURE_ADDR 43
 #define DXL_TORQUE_ON           1
 #define DXL_TORQUE_OFF          0
 #define DXL_NEUTRAL_SPEED       SIRENA_DXL_NEUTRAL_SPEED
@@ -147,6 +148,7 @@ typedef struct {
     bool speed_only;
     bool sync_write;
     bool read_positions;
+    bool read_temperature;
     uint16_t speed;
 } dxl_job_t;
 
@@ -678,8 +680,12 @@ static esp_err_t dynamixel_send(ftdi_device_t *dev, uint8_t id, uint8_t instruct
 static void dynamixel_handle_status_packet(const dynamixel_status_packet_t *packet)
 {
     if (packet->id == s_expect_id) {
-        if (s_read_capture && packet->param_len >= 2) {
-            s_read_value = (uint16_t)packet->params[0] | ((uint16_t)packet->params[1] << 8);
+        if (s_read_capture && packet->param_len >= 1) {
+            uint16_t value = packet->params[0];
+            if (packet->param_len >= 2) {
+                value |= (uint16_t)packet->params[1] << 8;
+            }
+            s_read_value = value;
         }
         s_status_hit = true;
         s_status_error = packet->error;
@@ -940,9 +946,9 @@ static bool send_write(ftdi_device_t *dev, uint8_t id, const uint8_t *params, si
     return true;
 }
 
-static bool read16(ftdi_device_t *dev, uint8_t id, uint8_t addr, uint16_t *value)
+static bool read_bytes(ftdi_device_t *dev, uint8_t id, uint8_t addr, uint8_t length, uint16_t *value)
 {
-    uint8_t params[2] = {addr, 2};
+    uint8_t params[2] = {addr, length};
     s_read_capture = true;
     bool answered = send_and_wait(dev, id, DXL_INST_READ, params, sizeof(params), DXL_PING_WAIT_MS);
     s_read_capture = false;
@@ -951,6 +957,11 @@ static bool read16(ftdi_device_t *dev, uint8_t id, uint8_t addr, uint16_t *value
     }
     *value = s_read_value;
     return true;
+}
+
+static bool read16(ftdi_device_t *dev, uint8_t id, uint8_t addr, uint16_t *value)
+{
+    return read_bytes(dev, id, addr, 2, value);
 }
 
 static bool write8_wait(ftdi_device_t *dev, uint8_t id, uint8_t addr, uint8_t value)
@@ -1073,6 +1084,30 @@ static esp_err_t run_sync(const dxl_job_t *job)
         ESP_LOGW(TAG, "sync write of %u servos was not sent", (unsigned)job->count);
     }
     return err;
+}
+
+static esp_err_t run_temperatures(const dxl_job_t *job)
+{
+    if (!wait_until_ready(&s_ftdi, job->timeout_ms)) {
+        ESP_LOGW(TAG, "U2D2 did not enumerate");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    sirena_dxl_goal_t *goals = (sirena_dxl_goal_t *)job->goals;
+    for (size_t i = 0; i < job->count; i++) {
+        uint16_t temp = 0;
+        goals[i].position = 0xFFFF;
+        if (!servo_bus_ready()) {
+            break;
+        }
+        if (!read_bytes(&s_ftdi, goals[i].id, DXL_PRESENT_TEMPERATURE_ADDR, 1, &temp)) {
+            ESP_LOGW(TAG, "id %u temperature was not read", goals[i].id);
+            continue;
+        }
+        goals[i].position = (uint16_t)(temp & 0xFF);
+        ESP_LOGI(TAG, "id %u %u C", goals[i].id, goals[i].position);
+    }
+    return ESP_OK;
 }
 
 static esp_err_t run_read(const dxl_job_t *job)
@@ -1204,7 +1239,9 @@ static void usb_client_task(void *arg)
     while (true) {
         dxl_job_t job;
         if (xQueueReceive(s_jobs, &job, 0) == pdTRUE) {
-            if (job.read_positions) {
+            if (job.read_temperature) {
+                s_result = run_temperatures(&job);
+            } else if (job.read_positions) {
                 s_result = run_read(&job);
             } else if (job.sync_write) {
                 s_result = run_sync(&job);
@@ -1281,7 +1318,7 @@ esp_err_t sirena_dxl_start(void)
 
 static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms,
                             bool goals_only, bool speed_only, bool sync_write, bool read_positions,
-                            uint16_t speed)
+                            bool read_temperature, uint16_t speed)
 {
     if (!s_started || s_jobs == NULL || s_done == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -1309,6 +1346,7 @@ static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32
         .speed_only = speed_only,
         .sync_write = sync_write,
         .read_positions = read_positions,
+        .read_temperature = read_temperature,
         .speed = speed,
     };
     if (xQueueSend(s_jobs, &job, pdMS_TO_TICKS(1000)) != pdTRUE) {
@@ -1322,30 +1360,35 @@ static esp_err_t submit_job(const sirena_dxl_goal_t *goals, size_t count, uint32
 
 esp_err_t sirena_dxl_ping_and_pose(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, false, false, false, false, 0);
+    return submit_job(goals, count, timeout_ms, false, false, false, false, false, 0);
 }
 
 esp_err_t sirena_dxl_move(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, true, false, false, false, 0);
+    return submit_job(goals, count, timeout_ms, true, false, false, false, false, 0);
 }
 
 esp_err_t sirena_dxl_move_at(const sirena_dxl_goal_t *goals, size_t count, uint16_t speed, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, true, false, false, false, speed);
+    return submit_job(goals, count, timeout_ms, true, false, false, false, false, speed);
 }
 
 esp_err_t sirena_dxl_set_speed(const sirena_dxl_goal_t *goals, size_t count, uint16_t speed, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, true, true, false, false, speed);
+    return submit_job(goals, count, timeout_ms, true, true, false, false, false, speed);
 }
 
 esp_err_t sirena_dxl_sync_move(const sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, true, false, true, false, 0);
+    return submit_job(goals, count, timeout_ms, true, false, true, false, false, 0);
 }
 
 esp_err_t sirena_dxl_read_positions(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
 {
-    return submit_job(goals, count, timeout_ms, true, false, false, true, 0);
+    return submit_job(goals, count, timeout_ms, true, false, false, true, false, 0);
+}
+
+esp_err_t sirena_dxl_read_temperatures(sirena_dxl_goal_t *goals, size_t count, uint32_t timeout_ms)
+{
+    return submit_job(goals, count, timeout_ms, false, false, false, false, true, 0);
 }
