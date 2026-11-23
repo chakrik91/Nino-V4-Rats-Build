@@ -90,11 +90,11 @@ static const char *TAG = "nino";
 /* MX-28 Moving Speed. 0 is uncapped. This file was tuned at 200 (~23 rpm):
    the knee goals are faster than the servo, and the cap is the step that walks. */
 #define NINO_WALK_SPEED  200
-/* txt/front.txt holds the chest behind the soles: with no shift the robot
-   sits back. 43 ticks fell forward, and 20 still did. 18 is a step under
-   that. The ankles move by the same amount so the soles are not tipped. */
-#define NINO_WALK_HIP_FORWARD    30
-#define NINO_WALK_ANKLE_FORWARD  30
+/* txt/front.txt holds the chest behind the soles. 40 sat the robot back
+   and 55 fell forward. 48 is between them. The ankles match the hips so
+   the soles stay level. */
+#define NINO_WALK_HIP_FORWARD    48
+#define NINO_WALK_ANKLE_FORWARD  48
 
 typedef struct {
     const char *name;
