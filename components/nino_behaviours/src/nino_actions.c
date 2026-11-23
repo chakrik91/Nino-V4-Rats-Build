@@ -95,8 +95,6 @@ static const char *TAG = "nino";
    the soles stay level. */
 #define NINO_WALK_HIP_FORWARD    48
 #define NINO_WALK_ANKLE_FORWARD  48
-/* Actions typed at the console need a pack above this. 12.88 V. */
-#define NINO_ACTION_MIN_MV       12880
 
 typedef struct {
     const char *name;
@@ -199,7 +197,6 @@ static void list_actions(void)
     ESP_LOGI(TAG, "device id prints the Wi-Fi MAC; Ok Nino or voice start opens a conversation");
     ESP_LOGI(TAG, "batt | adc | adc log [ms] | adc stop  GPIO 20 pack voltage");
     ESP_LOGI(TAG, "temp servo   present temperature of IDs 1-20");
-    ESP_LOGI(TAG, "an action needs the pack above 12.88 V");
 }
 
 static int parse_action(const uint8_t *start, const uint8_t *end)
@@ -445,25 +442,6 @@ static void restore_neutral_speed(void)
     sirena_dxl_goal_t goals[NINO_JOINTS];
     ids_of(goals);
     sirena_dxl_set_speed(goals, NINO_JOINTS, SIRENA_DXL_NEUTRAL_SPEED, NINO_MOVE_WAIT);
-}
-
-static bool action_battery_ok(const char *name)
-{
-    nino_battery_sample_t sample;
-    if (nino_battery_adc_read(&sample) != ESP_OK) {
-        ESP_LOGW(TAG, "%s held: battery was not read", name);
-        printf("Battery was not read. %s was not played.\n", name);
-        return false;
-    }
-    if (sample.battery_mv <= NINO_ACTION_MIN_MV) {
-        ESP_LOGW(TAG, "%s held: pack %ld mV, need more than %d mV",
-                 name, (long)sample.battery_mv, NINO_ACTION_MIN_MV);
-        printf("Pack is %ld.%02ld V. %s needs more than 12.88 V.\n",
-               (long)sample.battery_mv / 1000, labs((long)sample.battery_mv % 1000) / 10,
-               name);
-        return false;
-    }
-    return true;
 }
 
 static void print_servo_temperatures(void)
@@ -1320,9 +1298,7 @@ static void cli_task(void *arg)
                 continue;
             }
             if (same_text(line, "walk front")) {
-                if (action_battery_ok("walk front")) {
-                    play_walk_front();
-                }
+                play_walk_front();
                 show_prompt();
                 continue;
             }
@@ -1341,10 +1317,6 @@ static void cli_task(void *arg)
             if (match == NULL) {
                 ESP_LOGW(TAG, "unknown action '%s'", line);
                 list_actions();
-                show_prompt();
-                continue;
-            }
-            if (!action_battery_ok(match->name)) {
                 show_prompt();
                 continue;
             }
