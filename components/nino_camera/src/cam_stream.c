@@ -65,8 +65,28 @@ static uint32_t s_height;
 static int s_fd = -1;
 static uint8_t *s_cap[CAP_BUFS];
 static volatile bool s_session_active;
+static volatile int s_http_viewers;
 static volatile bool s_streaming;
 static TaskHandle_t s_cap_task;
+static portMUX_TYPE s_viewer_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static bool capture_wanted(void)
+{
+    return s_session_active || s_http_viewers > 0;
+}
+
+static void http_viewer(int delta)
+{
+    portENTER_CRITICAL(&s_viewer_mux);
+    s_http_viewers += delta;
+    if (s_http_viewers < 0) {
+        s_http_viewers = 0;
+    }
+    portEXIT_CRITICAL(&s_viewer_mux);
+    if (s_cap_task != NULL) {
+        xTaskNotifyGive(s_cap_task);
+    }
+}
 
 static int align16(int v)
 {
@@ -179,7 +199,7 @@ static bool stream_on(void)
         return false;
     }
     s_streaming = true;
-    ESP_LOGI(TAG, "CSI streaming for voice session");
+    ESP_LOGI(TAG, "CSI streaming");
     return true;
 }
 
@@ -220,9 +240,9 @@ static void capture_task(void *arg)
     uint32_t frames = 0;
     int64_t t0 = esp_timer_get_time();
     bool on = false;
-    ESP_LOGI(TAG, "CSI idle until a voice session");
+    ESP_LOGI(TAG, "CSI idle until a viewer");
     while (1) {
-        if (!s_session_active) {
+        if (!capture_wanted()) {
             if (on) {
                 stream_off();
                 on = false;
@@ -293,9 +313,28 @@ esp_err_t cam_stream_start(void)
 {
     fill_csi_config();
     const esp_video_init_config_t cfg = {.csi = &s_csi};
-    ESP_RETURN_ON_ERROR(esp_video_init(&cfg), TAG, "esp_video_init");
 
-    s_fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDWR);
+    /* The sensor shares the bus with the codec. A reset while it was
+       streaming leaves the first chip-id read unanswered. */
+    s_fd = -1;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) {
+            i2c_master_bus_handle_t bus = sirena_sensors_bus();
+            if (bus != NULL) {
+                i2c_master_bus_reset(bus);
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            ESP_LOGW(TAG, "camera probe retry %d", attempt + 1);
+        }
+        if (esp_video_init(&cfg) != ESP_OK) {
+            continue;
+        }
+        s_fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDWR);
+        if (s_fd >= 0) {
+            break;
+        }
+        ESP_LOGW(TAG, "camera sensor did not answer");
+    }
     ESP_RETURN_ON_FALSE(s_fd >= 0, ESP_FAIL, TAG, "open /dev/video0");
 
     struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
@@ -386,14 +425,16 @@ static esp_err_t jpg_get(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
         return ESP_FAIL;
     }
+    http_viewer(1);
     uint32_t seq = 0;
     size_t len = 0;
-    if (s_frame != NULL && xSemaphoreTake(s_frame, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (s_frame != NULL && xSemaphoreTake(s_frame, pdMS_TO_TICKS(3000)) == pdTRUE) {
         /* drain extra gives so a slow client does not pile up */
         while (xSemaphoreTake(s_frame, 0) == pdTRUE) {
         }
     }
     esp_err_t err = copy_latest(buf, cap, &len, &seq);
+    http_viewer(-1);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no frame");
         return ESP_FAIL;
@@ -414,6 +455,7 @@ static esp_err_t stream_get(httpd_req_t *req)
     }
     snprintf(hdr, sizeof(hdr), "multipart/x-mixed-replace; boundary=%s", boundary);
     httpd_resp_set_type(req, hdr);
+    http_viewer(1);
 
     uint32_t seq = 0;
     esp_err_t ret = ESP_OK;
@@ -440,8 +482,19 @@ static esp_err_t stream_get(httpd_req_t *req)
             break;
         }
     }
+    http_viewer(-1);
     heap_caps_free(buf);
     return ret;
+}
+
+static esp_err_t register_route(void *server, const httpd_uri_t *route)
+{
+    esp_err_t err = httpd_register_uri_handler(server, route);
+    if (err == ESP_ERR_HTTPD_HANDLER_EXISTS) {
+        httpd_unregister_uri_handler(server, route->uri, route->method);
+        err = httpd_register_uri_handler(server, route);
+    }
+    return err;
 }
 
 static void format_ip(char *ip, size_t n)
@@ -463,10 +516,12 @@ esp_err_t cam_http_attach(void *server)
     const httpd_uri_t jpg = {.uri = "/jpg", .method = HTTP_GET, .handler = jpg_get};
     const httpd_uri_t snapshot = {.uri = "/snapshot.jpg", .method = HTTP_GET, .handler = jpg_get};
     const httpd_uri_t stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_get};
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &index), TAG, "httpd /");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &jpg), TAG, "httpd /jpg");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &snapshot), TAG, "httpd /snapshot.jpg");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &stream), TAG, "httpd /stream");
+    /* Stream first. GET / may already be the status JSON; a failure there
+       must not leave /stream unregistered. */
+    ESP_RETURN_ON_ERROR(register_route(server, &stream), TAG, "httpd /stream");
+    ESP_RETURN_ON_ERROR(register_route(server, &jpg), TAG, "httpd /jpg");
+    ESP_RETURN_ON_ERROR(register_route(server, &snapshot), TAG, "httpd /snapshot.jpg");
+    ESP_RETURN_ON_ERROR(register_route(server, &index), TAG, "httpd /");
 
     char ip[16];
     format_ip(ip, sizeof(ip));

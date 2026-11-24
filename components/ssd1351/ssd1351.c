@@ -162,8 +162,11 @@ static void init_panel(void)
     write_data_byte(0x0E);
 
     write_cmd(ST7735_INVOFF);
+    /* The module is mounted upside down. 0xC8 was MY|MX|BGR. Clearing MY and MX
+       rotates the picture 180 degrees around the panel center, so the eyes stay
+       in the same place and read the right way up. */
     write_cmd(ST7735_MADCTL);
-    write_data_byte(0xC8);
+    write_data_byte(0x08);
     write_cmd(ST7735_COLMOD);
     write_data_byte(0x05);
 

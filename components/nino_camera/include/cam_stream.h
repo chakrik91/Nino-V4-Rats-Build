@@ -18,7 +18,7 @@ esp_err_t cam_http_attach(void *server);
  */
 bool cam_stream_copy_latest(uint8_t *dst, size_t dst_cap, size_t *out_len, uint32_t *out_seq);
 
-/** CSI stays idle until a voice session asks for frames, then stops again. */
+/** CSI stays idle until a voice session or a browser opens the stream. */
 void cam_stream_set_session_active(bool active);
 
 bool cam_stream_session_is_active(void);

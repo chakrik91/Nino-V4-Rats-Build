@@ -33,6 +33,14 @@ static esp_err_t (*s_http_extra)(void *);
 void nino_net_bind_http(esp_err_t (*attach)(void *server))
 {
     s_http_extra = attach;
+    /* Wi-Fi often has the server up before the camera task reaches here.
+       Storing the pointer alone leaves /stream unregistered. */
+    if (s_server != NULL && attach != NULL) {
+        esp_err_t err = attach(s_server);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "camera routes: %s", esp_err_to_name(err));
+        }
+    }
 }
 
 typedef struct {
@@ -691,17 +699,22 @@ esp_err_t nino_http_start(void)
             return err;
         }
     }
+    if (s_http_extra == NULL) {
+        const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = status_get};
+        err = httpd_register_uri_handler(s_server, &root);
+        if (err == ESP_ERR_HTTPD_HANDLER_EXISTS) {
+            err = ESP_OK;
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "route /: %s", esp_err_to_name(err));
+            return err;
+        }
+    }
+    /* Bind can land while the routes above are being registered. */
     if (s_http_extra != NULL) {
         err = s_http_extra(s_server);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "camera routes: %s", esp_err_to_name(err));
-            return err;
-        }
-    } else {
-        const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = status_get};
-        err = httpd_register_uri_handler(s_server, &root);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "route /: %s", esp_err_to_name(err));
             return err;
         }
     }

@@ -4,16 +4,17 @@
 #include "freertos/task.h"
 #include "ssd1351.h"
 
-/* Same panel layout as the other emotions: 128x96, shifted 8px below center. */
+/* Panel is 128x160 and mounted upside down. The scan is rotated 180 in the
+   driver, so the oval stays on the glass center with no extra vertical shift. */
 #define IDLE_WIDTH      OLED_WIDTH
 #define IDLE_HEIGHT     OLED_HEIGHT
 #define IDLE_CX         (IDLE_WIDTH / 2)
-#define IDLE_VOFFSET    8
+#define IDLE_VOFFSET    0
 #define IDLE_CY         (IDLE_HEIGHT / 2 + IDLE_VOFFSET)
 
 #define IDLE_CLIP_HALF_W  46
 #define IDLE_CLIP_Y0      (IDLE_CY - 52)
-#define IDLE_CLIP_Y1      (IDLE_CY + 44)
+#define IDLE_CLIP_Y1      (IDLE_CY + 52)
 
 #define IDLE_RX         NINO_EYE_IDLE_RX
 #define IDLE_RY         NINO_EYE_IDLE_RY

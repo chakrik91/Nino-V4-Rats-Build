@@ -32,5 +32,5 @@
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32p4"
   },
-  "idf.port": "COM9"
+  "idf.port": "COM18"
 }
