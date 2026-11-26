@@ -54,6 +54,13 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 # ES8311 shares the sensor I2C master. The legacy I2C driver is gone on IDF 6.
 # CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
 
+# Sensors and the pack ADC. Set any of these to n and rebuild to leave that
+# part out. The I2C bus stays up for the speaker and the camera.
+CONFIG_NINO_SENSOR_IMU=y
+CONFIG_NINO_SENSOR_TOUCH=y
+CONFIG_NINO_SENSOR_IR=y
+CONFIG_NINO_BATTERY_ADC=y
+
 # U2D2 on the USB host port. The adapter is often behind a hub.
 # The 4-mic uses the header full-speed PHY (GPIO 24/25) beside that hub.
 CONFIG_USB_HOST_HUBS_SUPPORTED=y

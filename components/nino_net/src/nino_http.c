@@ -4,6 +4,8 @@
  * With the camera bound, GET / is the live view and /status stays the bot JSON.
  * WAV chunks: POST /play_wav plus pause, resume, stop, and status.
  * PCM: WebSocket /ws/audio-stream. A second client gets {"ok":false,"error":"busy"}.
+ * Actions: GET /actions, POST /actions/play, POST /actions/stop.
+ * Battery: GET or POST /battery reads the GPIO 20 pack ADC.
  */
 #include "nino_net_priv.h"
 
@@ -494,6 +496,102 @@ static esp_err_t play_ctrl(httpd_req_t *req)
     return send_json(req, 404, "{\"ok\":false}");
 }
 
+static esp_err_t actions_get(httpd_req_t *req)
+{
+    char json[1024];
+    int head = snprintf(json, sizeof json, "{\"ok\":true,\"actions\":[");
+    if (head < 0 || (size_t)head >= sizeof json) {
+        return send_json(req, 500, "{\"ok\":false,\"error\":\"list\"}");
+    }
+    size_t used = (size_t)head;
+    const size_t count = nino_action_app_count();
+    for (size_t i = 0; i < count; i++) {
+        const char *name = nino_action_app_name(i);
+        char escaped[64];
+        json_escape(escaped, sizeof escaped, name != NULL ? name : "");
+        int wrote = snprintf(json + used, sizeof json - used, "%s\"%s\"", i == 0 ? "" : ",", escaped);
+        if (wrote < 0 || used + (size_t)wrote + 3 >= sizeof json) {
+            return send_json(req, 500, "{\"ok\":false,\"error\":\"list\"}");
+        }
+        used += (size_t)wrote;
+    }
+    memcpy(json + used, "]}", 3);
+    return send_json(req, 200, json);
+}
+
+static esp_err_t action_play_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_small(req, body, sizeof body) != ESP_OK) {
+        return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+    }
+    char name[32];
+    if (!json_str(body, "name", name, sizeof name)) {
+        return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+    }
+    esp_err_t err = nino_action_app_play(name);
+    if (err == ESP_ERR_NOT_FOUND) {
+        return send_json(req, 404, "{\"ok\":false,\"error\":\"unknown_action\"}");
+    }
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_json(req, 409, "{\"ok\":false,\"error\":\"busy\"}");
+    }
+    if (err != ESP_OK) {
+        return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+    }
+    char escaped[64];
+    char reply[128];
+    json_escape(escaped, sizeof escaped, name);
+    snprintf(reply, sizeof reply, "{\"ok\":true,\"name\":\"%s\"}", escaped);
+    return send_json(req, 200, reply);
+}
+
+static esp_err_t action_stop_post(httpd_req_t *req)
+{
+    if (req->content_len > 0) {
+        char body[64];
+        if (req->content_len >= sizeof body || read_small(req, body, sizeof body) != ESP_OK) {
+            return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+        }
+    }
+    nino_action_app_stop();
+    return send_json(req, 200, "{\"ok\":true,\"stopped\":true}");
+}
+
+static esp_err_t battery_get(httpd_req_t *req)
+{
+    if (req->method == HTTP_POST && req->content_len > 0) {
+        char body[64];
+        if (req->content_len >= sizeof body || read_small(req, body, sizeof body) != ESP_OK) {
+            return send_json(req, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+        }
+    }
+    nino_battery_sample_t sample;
+    esp_err_t read_err = nino_battery_adc_read(&sample);
+    if (read_err == ESP_ERR_NOT_SUPPORTED) {
+        return send_json(req, 503, "{\"ok\":false,\"error\":\"adc_disabled\"}");
+    }
+    if (read_err != ESP_OK) {
+        return send_json(req, 503, "{\"ok\":false,\"error\":\"adc_not_ready\"}");
+    }
+    const char *reason = nino_battery_absent_reason(&sample);
+    char json[256];
+    if (reason != NULL) {
+        snprintf(json, sizeof json,
+                 "{\"ok\":true,\"present\":false,\"reason\":\"%s\","
+                 "\"adc_mv\":%ld,\"battery_mv\":%ld,\"percent\":%u,\"raw\":%d,\"raw_span\":%d}",
+                 reason, (long)sample.adc_mv, (long)sample.battery_mv,
+                 (unsigned)sample.percent, (int)sample.raw, (int)sample.raw_span);
+    } else {
+        snprintf(json, sizeof json,
+                 "{\"ok\":true,\"present\":true,"
+                 "\"adc_mv\":%ld,\"battery_mv\":%ld,\"percent\":%u,\"raw\":%d,\"raw_span\":%d}",
+                 (long)sample.adc_mv, (long)sample.battery_mv,
+                 (unsigned)sample.percent, (int)sample.raw, (int)sample.raw_span);
+    }
+    return send_json(req, 200, json);
+}
+
 static esp_err_t play_status_get(httpd_req_t *req)
 {
     bool playing = false;
@@ -661,7 +759,7 @@ esp_err_t nino_http_start(void)
     config.server_port = 80;
     config.core_id = 0;
     config.stack_size = 8192;
-    config.max_uri_handlers = 24;
+    config.max_uri_handlers = 32;
     config.max_open_sockets = 6;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -689,6 +787,11 @@ esp_err_t nino_http_start(void)
         {.uri = "/play_wav/resume", .method = HTTP_POST, .handler = play_ctrl},
         {.uri = "/play_wav/stop", .method = HTTP_POST, .handler = play_ctrl},
         {.uri = "/play_wav/status", .method = HTTP_GET, .handler = play_status_get},
+        {.uri = "/actions", .method = HTTP_GET, .handler = actions_get},
+        {.uri = "/actions/play", .method = HTTP_POST, .handler = action_play_post},
+        {.uri = "/actions/stop", .method = HTTP_POST, .handler = action_stop_post},
+        {.uri = "/battery", .method = HTTP_GET, .handler = battery_get},
+        {.uri = "/battery", .method = HTTP_POST, .handler = battery_get},
         {.uri = "/ws/status", .method = HTTP_GET, .handler = ws_status, .is_websocket = true},
         {.uri = "/ws/audio-stream", .method = HTTP_GET, .handler = ws_audio, .is_websocket = true},
     };

@@ -23,6 +23,19 @@ typedef struct {
 /* Pack voltage on GPIO 20. Implemented in nino_behaviours. */
 esp_err_t nino_battery_adc_read(nino_battery_sample_t *out);
 
+/* NULL when the divider reading looks like a connected pack. */
+const char *nino_battery_absent_reason(const nino_battery_sample_t *sample);
+
+/* Actions the app may list and play. "walk front" is last. */
+size_t nino_action_app_count(void);
+const char *nino_action_app_name(size_t index);
+
+/* Queue one action for the motion console. "walk front" renews a 1 s lease. */
+esp_err_t nino_action_app_play(const char *name);
+
+/* Drop a queued action and end walk front. A pose already playing runs out. */
+esp_err_t nino_action_app_stop(void);
+
 typedef struct {
     esp_err_t (*set_volume)(int volume);
     int (*get_volume)(void);

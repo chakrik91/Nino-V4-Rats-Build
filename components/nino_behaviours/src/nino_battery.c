@@ -18,6 +18,7 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -58,9 +59,9 @@ _Static_assert(BATT_ADC_GPIO != 19, "battery ADC GPIO must not steal SDIO CMD");
 #define LOW_CLEAR_MV 14000
 #define LOW_MIN_VALID_MV 10700
 #define LOW_MAX_VALID_MV 17600
-#define BATT_WARN_ENTER_MV 13333
-#define BATT_STAND_SIT_MV 12500
-#define BATT_SIT_SLEEP_MV 12000
+#define BATT_WARN_ENTER_MV 12000
+#define BATT_STAND_SIT_MV 11500
+#define BATT_SIT_SLEEP_MV 11000
 #define BATT_WARN_PERIOD_US 60000000LL
 #define LOW_POLL_MS 2000
 #define LOW_TASK_STACK 4096
@@ -179,6 +180,11 @@ static const char *pack_absent_reason(bool read_ok, const nino_battery_sample_t 
     return NULL;
 }
 
+const char *nino_battery_absent_reason(const nino_battery_sample_t *sample)
+{
+    return pack_absent_reason(true, sample);
+}
+
 static bool motion_busy(void)
 {
     return nino_action_busy() || nino_speaker_busy() || nino_net_audio_active();
@@ -260,6 +266,10 @@ static void init_calibration(void)
 
 esp_err_t nino_battery_adc_read(nino_battery_sample_t *out)
 {
+#if !CONFIG_NINO_BATTERY_ADC
+    (void)out;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
     if (!s_ready || s_adc == NULL || out == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -275,10 +285,15 @@ esp_err_t nino_battery_adc_read(nino_battery_sample_t *out)
     }
     fill_sample(out, raw, span);
     return ESP_OK;
+#endif
 }
 
 esp_err_t nino_battery_adc_init(void)
 {
+#if !CONFIG_NINO_BATTERY_ADC
+    ESP_LOGI(TAG, "battery ADC is off in this build");
+    return ESP_ERR_NOT_SUPPORTED;
+#else
     if (s_ready) {
         return ESP_OK;
     }
@@ -349,12 +364,13 @@ esp_err_t nino_battery_adc_init(void)
                      (long)sample.battery_mv, (long)sample.adc_mv, (int)sample.raw,
                      (int)sample.raw_span, absent);
         } else {
-            ESP_LOGI(TAG, "pack present vin=%ld mV — warn ≤13.33 V, sit ≤12.5 V, sleep ≤12.0 V",
+            ESP_LOGI(TAG, "pack present vin=%ld mV — clip ≤12.0 V, sit <11.5 V, sleep ≤11.0 V",
                      (long)sample.battery_mv);
         }
     }
     start_low_monitor();
     return ESP_OK;
+#endif
 }
 
 bool nino_battery_adc_ready(void)
@@ -450,7 +466,7 @@ static void low_battery_task(void *arg)
                 post_event(NINO_BATT_EVENT_SIT_SLEEP);
                 ESP_LOGW(TAG, "pack %ld mV — battery clip then sit sleep", (long)mv);
             }
-        } else if (mv <= BATT_STAND_SIT_MV) {
+        } else if (mv < BATT_STAND_SIT_MV) {
             if (!s_did_stand_sit) {
                 s_did_stand_sit = true;
                 post_event(NINO_BATT_EVENT_STAND_SIT);
@@ -461,7 +477,7 @@ static void low_battery_task(void *arg)
             if (s_warn_last_us == 0 || now - s_warn_last_us >= BATT_WARN_PERIOD_US) {
                 s_warn_last_us = now;
                 post_event(NINO_BATT_EVENT_WARN);
-                ESP_LOGW(TAG, "pack %ld mV — battery clip", (long)mv);
+                ESP_LOGW(TAG, "pack %ld mV — battery clip, no pose", (long)mv);
             }
             if (!s_low_alert) {
                 enter_low_battery(mv);
@@ -505,11 +521,11 @@ static void print_sample(const nino_battery_sample_t *s)
     if (absent != NULL) {
         printf("No pack (reason=%s) — low-battery check skipped.\n", absent);
     } else if (s->battery_mv <= BATT_SIT_SLEEP_MV) {
-        printf("Pack is at or below 12.0 V — sit sleep after the battery clip.\n");
-    } else if (s->battery_mv <= BATT_STAND_SIT_MV) {
-        printf("Pack is at or below 12.5 V — stand to sit after the battery clip.\n");
+        printf("Pack is at or below 11.0 V — sit sleep after the battery clip.\n");
+    } else if (s->battery_mv < BATT_STAND_SIT_MV) {
+        printf("Pack is below 11.5 V — stand to sit after the battery clip.\n");
     } else if (s->battery_mv <= BATT_WARN_ENTER_MV) {
-        printf("Pack is at or below 13.33 V — battery clip every 1 min until 12.5 V.\n");
+        printf("Pack is at or below 12.0 V — battery clip every 1 min, no pose.\n");
     }
 }
 
@@ -588,6 +604,13 @@ int nino_battery_handle_line(const char *line)
     if (line == NULL) {
         return 0;
     }
+#if !CONFIG_NINO_BATTERY_ADC
+    if (strcmp(line, "batt") == 0 || strcmp(line, "adc") == 0 || strncmp(line, "adc ", 4) == 0) {
+        printf("Battery ADC is off in this build.\n");
+        return 1;
+    }
+    return 0;
+#else
     if (strcmp(line, "batt") == 0 || strcmp(line, "adc") == 0) {
         nino_battery_print();
         return 1;
@@ -618,4 +641,5 @@ int nino_battery_handle_line(const char *line)
     }
     printf("Usage: adc | adc log [ms] | adc stop | batt\n");
     return 1;
+#endif
 }

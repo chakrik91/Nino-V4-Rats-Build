@@ -44,9 +44,11 @@ static const char *TAG = "nino";
 #define IMU_CLEAR_CONFIRM  5
 
 static volatile bool s_ir_blocked;
+#if CONFIG_NINO_SENSOR_IMU
 static unsigned s_fall_hits;
 static unsigned s_clear_hits;
 static bool s_wait_upright;
+#endif
 
 bool nino_ir_blocked(void)
 {
@@ -60,6 +62,7 @@ static void play_local(nino_clip_t clip)
     nino_net_preempt(false);
 }
 
+#if CONFIG_NINO_SENSOR_IMU
 static bool imu_motion_busy(void)
 {
     return nino_action_busy() || nino_speaker_busy() || nino_net_audio_active();
@@ -130,10 +133,15 @@ static void maybe_imu_getup(const sirena_sensors_reading_t *sample, bool speaker
     }
     begin_getup(sample, speaker_ok);
 }
+#endif
 
 /* Hello has finished. One tilt reading, the same fallen test as the loop. */
 static void check_fallen_after_hello(bool speaker_ok)
 {
+#if !CONFIG_NINO_SENSOR_IMU
+    (void)speaker_ok;
+    return;
+#else
     sirena_sensors_reading_t sample;
     if (sirena_sensors_bus() == NULL || sirena_sensors_read(&sample) != ESP_OK || !sample.imu_ok) {
         ESP_LOGW(TAG, "tilt after hello was not read");
@@ -151,6 +159,7 @@ static void check_fallen_after_hello(bool speaker_ok)
         return;
     }
     begin_getup(&sample, speaker_ok);
+#endif
 }
 
 #if CONFIG_USB4MIC_ENABLE
@@ -241,6 +250,7 @@ static void start_network(bool speaker_ok)
     }
 }
 
+#if CONFIG_NINO_SENSOR_IMU || CONFIG_NINO_SENSOR_TOUCH || CONFIG_NINO_SENSOR_IR
 static void log_reading(const sirena_sensors_reading_t *sample)
 {
     if (sample->imu_ok) {
@@ -277,6 +287,7 @@ static void log_reading(const sirena_sensors_reading_t *sample)
              sample->touch_keys,
              ir);
 }
+#endif
 
 static size_t load_neutral(sirena_dxl_goal_t *out, size_t max)
 {
@@ -355,16 +366,24 @@ static void body_task(void *arg)
         }
     }
     start_network(speaker_ok);
+#if CONFIG_NINO_BATTERY_ADC
     if (nino_battery_adc_init() != ESP_OK) {
         ESP_LOGW(TAG, "battery ADC on GPIO 20 did not start");
     }
+#else
+    ESP_LOGI(TAG, "battery ADC is off in this build");
+#endif
     if (speaker_ok) {
         play_local(NINO_CLIP_BOOT);
     }
 
+#if CONFIG_NINO_SENSOR_IMU || CONFIG_NINO_SENSOR_TOUCH || CONFIG_NINO_SENSOR_IR
     if (sirena_sensors_bus() != NULL) {
         sirena_sensors_probe();
     }
+#else
+    ESP_LOGI(TAG, "IMU, touch and distance are off in this build");
+#endif
 
     sirena_dxl_goal_t pose[NINO_POSE_MAX];
     size_t pose_count = load_neutral(pose, NINO_POSE_MAX);
@@ -383,21 +402,29 @@ static void body_task(void *arg)
     ESP_LOGI(TAG, "ready");
     nino_cli_start();
 
+#if CONFIG_NINO_SENSOR_TOUCH
     bool touch_down = false;
+#endif
+#if CONFIG_NINO_SENSOR_IR
     bool obstacle = false;
+#endif
     bool hello_played = false;
+#if CONFIG_NINO_SENSOR_IMU || CONFIG_NINO_SENSOR_TOUCH || CONFIG_NINO_SENSOR_IR
     unsigned log_tick = 0;
+#endif
     TickType_t next_sensor = 0;
     while (true) {
         TickType_t now = xTaskGetTickCount();
         if (now >= next_sensor) {
             next_sensor = now + pdMS_TO_TICKS(NINO_READ_PERIOD);
+#if CONFIG_NINO_SENSOR_IMU || CONFIG_NINO_SENSOR_TOUCH || CONFIG_NINO_SENSOR_IR
             sirena_sensors_reading_t sample;
             if (sirena_sensors_bus() != NULL && sirena_sensors_read(&sample) == ESP_OK) {
                 if (log_tick++ % 7 == 0) {
                     log_reading(&sample);
                 }
 
+#if CONFIG_NINO_SENSOR_TOUCH
                 if (sample.touch_ok) {
                     bool down = sample.touch_keys != 0;
                     if (down && !touch_down && speaker_ok) {
@@ -405,6 +432,8 @@ static void body_task(void *arg)
                     }
                     touch_down = down;
                 }
+#endif
+#if CONFIG_NINO_SENSOR_IR
                 if (sample.ir_ok) {
                     bool blocked = sample.distance_cm > 0.0f &&
                                    sample.distance_cm <= NINO_OBSTACLE_CM;
@@ -416,8 +445,12 @@ static void body_task(void *arg)
                 } else {
                     s_ir_blocked = false;
                 }
+#endif
+#if CONFIG_NINO_SENSOR_IMU
                 maybe_imu_getup(&sample, speaker_ok);
+#endif
             }
+#endif
         }
         if (speaker_ok && !hello_played && nino_wifi_sta_ready(NULL)) {
             hello_played = true;

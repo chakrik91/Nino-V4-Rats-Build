@@ -8,6 +8,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -269,9 +270,15 @@ esp_err_t sirena_sensors_probe(void)
 {
     ESP_RETURN_ON_FALSE(s_bus != NULL, ESP_ERR_INVALID_STATE, TAG, "bus not open");
     scan_bus();
+#if CONFIG_NINO_SENSOR_IMU
     probe_mpu();
+#endif
+#if CONFIG_NINO_SENSOR_TOUCH
     probe_touch();
+#endif
+#if CONFIG_NINO_SENSOR_IR
     probe_ir();
+#endif
     return ESP_OK;
 }
 

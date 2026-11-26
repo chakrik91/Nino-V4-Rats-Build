@@ -1,3 +1,36 @@
+menu "NiNO sensors"
+
+    config NINO_SENSOR_IMU
+        bool "IMU (MPU9250) fall detection"
+        default y
+        help
+            Read the IMU on the sensor I2C bus and play the get-up
+            when the robot has fallen. Turn this off to build without it.
+
+    config NINO_SENSOR_TOUCH
+        bool "Touch (QT2120)"
+        default y
+        help
+            Read the touch keys and play the don't-touch clip.
+            Turn this off to build without it.
+
+    config NINO_SENSOR_IR
+        bool "Distance (GP2Y0E03)"
+        default y
+        help
+            Read the IR distance sensor and play the obstacle clip while walking.
+            Turn this off to build without it.
+
+    config NINO_BATTERY_ADC
+        bool "Battery pack ADC on GPIO 20"
+        default y
+        help
+            Read the pack divider and play the low-battery clip and sit poses.
+            Turn this off to build without the ADC. GET /battery then reports
+            adc_disabled. The speaker and camera still use the I2C bus.
+
+endmenu
+
 menu "NiNO USB microphone"
 
     config USB4MIC_ENABLE

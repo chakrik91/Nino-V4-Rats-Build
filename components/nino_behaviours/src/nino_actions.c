@@ -140,14 +140,22 @@ static uint16_t s_walk[NINO_WALK_MAX][NINO_JOINTS];
 static size_t s_walk_count;
 static char s_walk_text[512];
 static bool s_accept_stop;
-static bool s_stop;
+static volatile bool s_stop;
 static volatile bool s_action_busy;
 static volatile bool s_walk_active;
+static volatile bool s_walk_from_app;
+static volatile TickType_t s_walk_lease;
+static portMUX_TYPE s_req_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_req_name[32];
+static volatile bool s_req_pending;
+
+#define NINO_APP_WALK_LEASE_MS 1000
 static char s_typed[16];
 static size_t s_typed_len;
 
 static int read_key(void);
 static bool poll_stop(void);
+static void play_walk_front(void);
 
 static bool parse_speaker_volume(const char *line, int *volume)
 {
@@ -269,8 +277,24 @@ static int parse_action(const uint8_t *start, const uint8_t *end)
     return (int)s_frame_count;
 }
 
+static bool app_walk_quiet(void)
+{
+    if (!s_walk_from_app || s_stop) {
+        return s_stop && s_walk_from_app;
+    }
+    if ((int32_t)(xTaskGetTickCount() - s_walk_lease) >= 0) {
+        ESP_LOGI(TAG, "walk front stopped: the app went quiet");
+        s_stop = true;
+        return true;
+    }
+    return false;
+}
+
 static bool poll_stop(void)
 {
+    if (app_walk_quiet()) {
+        return true;
+    }
     if (!s_accept_stop || s_stop) {
         return s_stop;
     }
@@ -411,7 +435,7 @@ static esp_err_t ease_between(const uint16_t *from, const uint16_t *to, uint32_t
     TickType_t started = xTaskGetTickCount();
     int step = 0;
     while (step < steps) {
-        if (s_accept_stop && s_stop) {
+        if (app_walk_quiet() || (s_accept_stop && s_stop)) {
             return ESP_ERR_INVALID_STATE;
         }
         step++;
@@ -430,7 +454,7 @@ static esp_err_t ease_between(const uint16_t *from, const uint16_t *to, uint32_t
             break;
         }
         wait_until(started + pdMS_TO_TICKS((uint32_t)step * NINO_GOAL_MS));
-        if (s_accept_stop && s_stop) {
+        if (app_walk_quiet() || (s_accept_stop && s_stop)) {
             return ESP_ERR_INVALID_STATE;
         }
     }
@@ -537,6 +561,121 @@ static void play_action(const nino_action_t *action)
 bool nino_action_busy(void)
 {
     return s_action_busy || s_walk_active;
+}
+
+static bool app_listed(const char *name)
+{
+    return name != NULL && strcmp(name, "battery stand sit") != 0 &&
+           strcmp(name, "imu forward getup") != 0;
+}
+
+size_t nino_action_app_count(void)
+{
+    size_t count = 1;
+    for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
+        if (app_listed(s_actions[i].name)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+const char *nino_action_app_name(size_t index)
+{
+    size_t seen = 0;
+    for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
+        if (!app_listed(s_actions[i].name)) {
+            continue;
+        }
+        if (seen == index) {
+            return s_actions[i].name;
+        }
+        seen++;
+    }
+    if (index == seen) {
+        return "walk front";
+    }
+    return NULL;
+}
+
+static void renew_app_walk(void)
+{
+    s_walk_lease = xTaskGetTickCount() + pdMS_TO_TICKS(NINO_APP_WALK_LEASE_MS);
+}
+
+esp_err_t nino_action_app_play(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i < nino_action_app_count(); i++) {
+        const char *listed = nino_action_app_name(i);
+        if (listed != NULL && same_text(name, listed)) {
+            match = listed;
+            break;
+        }
+    }
+    if (match == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    taskENTER_CRITICAL(&s_req_lock);
+    if (same_text(match, "walk front") && s_walk_from_app) {
+        renew_app_walk();
+        taskEXIT_CRITICAL(&s_req_lock);
+        return ESP_OK;
+    }
+    if (s_req_pending || s_action_busy || s_walk_active || s_walk_from_app) {
+        taskEXIT_CRITICAL(&s_req_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    snprintf(s_req_name, sizeof s_req_name, "%s", match);
+    s_req_pending = true;
+    taskEXIT_CRITICAL(&s_req_lock);
+    return ESP_OK;
+}
+
+esp_err_t nino_action_app_stop(void)
+{
+    taskENTER_CRITICAL(&s_req_lock);
+    s_req_pending = false;
+    if (s_walk_active || s_accept_stop) {
+        s_stop = true;
+    }
+    taskEXIT_CRITICAL(&s_req_lock);
+    return ESP_OK;
+}
+
+static bool take_app_action(char *name, size_t cap)
+{
+    bool got = false;
+    taskENTER_CRITICAL(&s_req_lock);
+    if (s_req_pending && cap > 0) {
+        snprintf(name, cap, "%s", s_req_name);
+        s_req_pending = false;
+        got = true;
+    }
+    taskEXIT_CRITICAL(&s_req_lock);
+    return got;
+}
+
+static void run_app_action(const char *name)
+{
+    if (same_text(name, "walk front")) {
+        s_walk_from_app = true;
+        renew_app_walk();
+        play_walk_front();
+        s_walk_from_app = false;
+        return;
+    }
+    for (size_t i = 0; i < sizeof(s_actions) / sizeof(s_actions[0]); i++) {
+        if (same_text(name, s_actions[i].name)) {
+            play_action(&s_actions[i]);
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "app action '%s' was not played", name);
 }
 
 esp_err_t nino_action_play_name(const char *name)
@@ -1255,6 +1394,12 @@ static void cli_task(void *arg)
     while (true) {
         int ch = read_key();
         if (ch < 0) {
+            char requested[32];
+            if (length == 0 && take_app_action(requested, sizeof requested)) {
+                run_app_action(requested);
+                show_prompt();
+                continue;
+            }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -1298,6 +1443,7 @@ static void cli_task(void *arg)
                 continue;
             }
             if (same_text(line, "walk front")) {
+                s_walk_from_app = false;
                 play_walk_front();
                 show_prompt();
                 continue;
